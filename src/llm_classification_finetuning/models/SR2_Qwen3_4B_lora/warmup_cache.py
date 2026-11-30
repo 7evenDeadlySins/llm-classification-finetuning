@@ -27,6 +27,24 @@ from .heads import (
 )
 
 
+def capture_rng(device: torch.device) -> dict:
+	algorithm, keys, position, gaussian, cached = np.random.get_state()
+	return {
+		"python": random.getstate(),
+		"numpy": (algorithm, keys.tolist(), position, gaussian, cached),
+		"torch": torch.get_rng_state(),
+		"cuda": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+	}
+
+
+def restore_rng(state: dict, device: torch.device) -> None:
+	random.setstate(state["python"])
+	np.random.set_state(HeadWarmupCache._numpy_state(state["numpy"]))
+	torch.set_rng_state(state["torch"])
+	if device.type == "cuda":
+		torch.cuda.set_rng_state(state["cuda"], device)
+
+
 @dataclass(frozen=True, slots=True)
 class WarmupCacheContext:
 	"""Training IDs, labels, and immutable encoding identities from batch preparation."""
@@ -180,7 +198,6 @@ class HeadWarmupCache:
 		"""Publish only after the final warmup train/validation evaluation completes."""
 		path = self.path(entry)
 		try:
-			numpy_state = np.random.get_state()
 			payload = {
 				"metadata": entry.metadata,
 				"source_precision": self._gpu.precision,
@@ -196,20 +213,7 @@ class HeadWarmupCache:
 					for name, parameter in head.named_parameters()
 				},
 				"scaler_state": scaler.state_dict(),
-				"rng_state": {
-					"python": random.getstate(),
-					"numpy": (
-						numpy_state[0],
-						numpy_state[1].tolist(),
-						numpy_state[2],
-						numpy_state[3],
-						numpy_state[4],
-					),
-					"torch": torch.get_rng_state(),
-					"cuda": torch.cuda.get_rng_state(self._device)
-					if self._device.type == "cuda"
-					else None,
-				},
+				"rng_state": capture_rng(self._device),
 			}
 			self._validate(payload, entry.metadata)
 			with CacheStorage(path).open("w") as session:
@@ -252,12 +256,7 @@ class HeadWarmupCache:
 				}
 		if state["source_precision"] == self._gpu.precision == "fp16":
 			scaler.load_state_dict(state["scaler_state"])
-		rng = state["rng_state"]
-		random.setstate(rng["python"])
-		np.random.set_state(self._numpy_state(rng["numpy"]))
-		torch.set_rng_state(rng["torch"])
-		if self._device.type == "cuda":
-			torch.cuda.set_rng_state(rng["cuda"], self._device)
+		restore_rng(state["rng_state"], self._device)
 
 	def _validate(self, payload: Any, metadata: dict[str, Any]) -> None:
 		"""Validate every restorable component before assigning live model state."""

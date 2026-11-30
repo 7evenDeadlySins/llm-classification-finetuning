@@ -1,11 +1,12 @@
 # Project Instructions
 
-## Logic Structure
+## Documentation
 
+Write concise documentation.
 Update structure.md for project structure and module responsibilities.
-You may split detailed documentation into /docs as the complexity grows.
+Split detailed documentation into /docs as the complexity grows.
 
-## Code Style
+## Code
 
 Modify code only when I ask.
 Follow the OOP principle if applicable.

@@ -13,6 +13,7 @@ await(async () => {
     g4: /(?:^|[^A-Za-z0-9])G4(?![A-Za-z0-9])/i,
     connectingBtn: /(?:正在连接|正在分配|正在初始化|正在重新连接|正在排队|\b(?:Connecting|Allocating|Initializing|Reconnecting|Queuing|Busy)\b)/i,
     connectingBar: /(?:正在连接|正在分配|正在初始化|正在重新连接|正在排队|\b(?:Connecting|Allocating|Initializing|Reconnecting|Queuing)\b)/i,
+    connectingTo: /正在连接到|Connecting to/i,
     disconnectedLabel: /^(?:连接|重新连接|(?:Connect|Reconnect)\b)/i,
     disconnectedTip: /点击即可连接|Click to connect/i,
     connectedTip: /已连接到|Connected to/i,
@@ -21,7 +22,8 @@ await(async () => {
     changeConfirm: /断开连接并删除运行时|重置此运行时|更改运行时类型|终止.*会话|删除.*运行时|Disconnect and delete runtime|reset this runtime|Change runtime type|terminate.*session/i,
     blocker: /验证|captcha|robot|配额|quota|usage limit|上限|超过/i,
     unavailable: /GPU|不可用|unavailable|CPU|无法连接|无法分配|连接失败|Cannot connect|Unable to connect|Could not connect/i,
-    accelerator: /(?:G4|A100|L4|T4|H100|H200|B200|V100|TPU|CPU)/i,
+    nonG4Backend: /(?:^|[^A-Za-z0-9])(?:A100|L4|T4|H100|H200|B200|V100|TPU|CPU)(?![A-Za-z0-9])|Compute Engine/i,
+    runtimeLabel: /(?:G4|A100|L4|T4|H100|H200|B200|V100|TPU|CPU|Compute Engine|Python\s*3)/i,
   };
 
   const DLG_ACTIONS = {
@@ -188,6 +190,7 @@ await(async () => {
 
   const connectHost = () => document.querySelector('colab-connect-button');
   const statusBarEl = () => document.querySelector('colab-status-bar');
+  const statusBarText = () => deepText(statusBarEl());
   const runtimeOptionsEl = () => deepQuery(statusBarEl(), '#runtime-options');
   const statusText = () => deepText(runtimeOptionsEl());
   const fallbackSnackbar = () => document.querySelector('colab-snackbar.gpu-model-fallback[open]');
@@ -210,10 +213,22 @@ await(async () => {
   const topDialog = (excludeChange = true, excludeOpening = false) => openDialogs(excludeChange, excludeOpening).pop() || null;
   const isDialogClosed = (dlg) => !dlg || !dlg.isConnected || !dlg.hasAttribute('open');
   const isDisconnectDialog = (dlg) => Boolean(dlg && !dlg.classList.contains('change-runtime-type') && RE.disconnectDlg.test(deepText(dlg)));
+  const findChangeConfirmDialog = () => (
+    document.querySelector('md-dialog.dismiss-runtime-warning[open]')
+    || openDialogs().find((d) => RE.changeConfirm.test(deepText(d)))
+    || null
+  );
 
   const isConnecting = () => {
     const { txt, tip } = connectInfo();
-    return RE.connectingBtn.test(txt) || RE.connectingBtn.test(tip) || RE.connectingBar.test(deepText(statusBarEl()));
+    return RE.connectingBtn.test(txt) || RE.connectingBtn.test(tip) || RE.connectingBar.test(statusBarText());
+  };
+
+  const getConnectingFallback = () => {
+    const bar = statusBarText();
+    if (!RE.connectingTo.test(bar) || RE.g4.test(bar)) return '';
+    if (RE.nonG4Backend.test(bar) || /Python\s*3/i.test(bar)) return bar;
+    return '';
   };
 
   const isDisconnected = () => {
@@ -265,35 +280,35 @@ await(async () => {
     return deepQueryFirst(dlg, sels) || deepQueryAll(dlg, btnSel).find((x) => re.test(deepText(x))) || null;
   };
 
-  const confirmDialog = async (dlg, action = 'ok') => {
-    const closed = () => isDialogClosed(dlg);
-    if (closed()) return true;
-    await waitFor(() => closed() || !dlg.classList.contains('colab-dialog-opening'), 2500, 80);
-    if (closed()) return true;
+  const confirmDialog = async (dlg, action = 'ok', { waitMs = 1200, stopWhen = null } = {}) => {
+    const done = () => isDialogClosed(dlg) || Boolean(stopWhen?.());
+    if (done()) return true;
+    await waitFor(() => done() || !dlg.classList.contains('colab-dialog-opening'), 2500, 80);
+    if (done()) return true;
     await sleep(100);
 
     const btn = await waitFor(() => {
-      if (closed()) return { closed: true };
+      if (done()) return { done: true };
       const b = findDialogBtn(dlg, action);
       return isBtnReady(b) ? b : null;
     }, 3000, 80);
 
-    if (btn?.closed || closed()) return true;
+    if (btn?.done || done()) return true;
     if (!btn) {
       if (action !== 'cancel') return false;
-      return trySteps([() => dlg.close?.('cancel'), () => sendKey(document, 'Escape', 27)], closed, 1500);
+      return trySteps([() => dlg.close?.('cancel'), () => sendKey(document, 'Escape', 27)], done, 1500);
     }
 
     return trySteps([
       () => press(btn),
       async () => {
-        btn.click();
+        await press(btn);
         await sleep(80);
-        if (!closed()) await clickAt(btn);
+        if (!done()) await clickAt(btn);
       },
       () => dlg.close?.(action === 'ok' ? (btn.getAttribute('value') || 'ok') : 'cancel'),
       ...(action === 'cancel' ? [() => sendKey(document, 'Escape', 27)] : []),
-    ], closed, 1200);
+    ], done, waitMs);
   };
 
   const findVisibleMenuItem = (cmd) => {
@@ -386,7 +401,8 @@ await(async () => {
     await trySteps([
       ...(closeBtn ? [() => press(closeBtn)] : []),
       () => (typeof toast.close === 'function' ? toast.close() : toast.removeAttribute('open')),
-    ], () => !fallbackSnackbar(), 1000);
+      () => toast.removeAttribute('open'),
+    ], () => !fallbackSnackbar(), 800);
   };
 
   // ---------- 4. 运行时业务动作 ----------
@@ -401,6 +417,7 @@ await(async () => {
 
   const triggerConnect = async () => {
     if (isActiveConnect()) return true;
+    await dismissFallback();
     const { btn } = connectInfo();
     const content = btn && deepQuery(btn, '.connect-button-content');
     if (await trySteps([
@@ -422,28 +439,29 @@ await(async () => {
     }
     const existing = openDialogs().filter(isDisconnectDialog).pop();
     if (existing) {
-      await confirmDialog(existing, 'ok');
+      await confirmDialog(existing, 'ok', { waitMs: 500 });
     } else {
       if (!(await runMenuCommand('powerwash-current-vm'))) {
         await clearDisconnectDialogs();
         return Boolean(await waitFor(isDisconnected, 3000, 80));
       }
       const res = await waitFor(() => (isDisconnected() ? { done: true } : topDialog() && { dlg: topDialog() }), 5000, 80);
-      if (res?.dlg) await confirmDialog(res.dlg, 'ok');
+      if (res?.dlg) await confirmDialog(res.dlg, 'ok', { waitMs: 500 });
     }
     const ok = await waitFor(isDisconnected, 15_000, 150);
     await clearDisconnectDialogs();
+    await dismissFallback();
     return Boolean(ok || isDisconnected());
   };
 
   const switchToG4 = async ({ forceDialog = false } = {}) => {
     if (isConnecting()) return true;
     const wasConnected = isConnected();
+    await dismissFallback();
+
     if (!forceDialog && !wasConnected && RE.g4.test(connectInfo().txt) && !document.querySelector('md-dialog.change-runtime-type[open]')) {
       return true;
     }
-
-    await dismissFallback();
 
     let dlg = document.querySelector('md-dialog.change-runtime-type[open]');
     for (let attempt = 0; attempt < 2 && !dlg && !shouldStop(); attempt++) {
@@ -480,19 +498,39 @@ await(async () => {
       return false;
     }
 
-    await confirmDialog(dlg, 'ok');
+    await confirmDialog(dlg, 'ok', {
+      waitMs: 1200,
+      stopWhen: () => Boolean(findChangeConfirmDialog()),
+    });
 
     if (!wasConnected) {
       await waitFor(() => RE.g4.test(connectInfo().txt) || isConnecting() || isConnected(), 3000, 80);
+      await dismissFallback();
       return true;
     }
 
     const switched = () => isConnecting() || isDisconnected() || RE.g4.test(statusText()) || Boolean(getBlocker());
-    const transition = await waitFor(() => (switched() ? { done: true } : topDialog() && { dlg: topDialog() }), 10_000, 80);
-    if (transition?.dlg && !getBlocker() && RE.changeConfirm.test(deepText(transition.dlg))) {
-      await confirmDialog(transition.dlg, 'ok');
+    const transition = await waitFor(() => {
+      const warnDlg = findChangeConfirmDialog();
+      if (warnDlg) return { dlg: warnDlg };
+      if (switched()) return { done: true };
+      const d = topDialog();
+      return d ? { dlg: d } : null;
+    }, 10_000, 80);
+
+    if (transition?.dlg && !getBlocker() && (transition.dlg.classList.contains('dismiss-runtime-warning') || RE.changeConfirm.test(deepText(transition.dlg)))) {
+      await confirmDialog(transition.dlg, 'ok', { waitMs: 500 });
+      // 实测 dismiss-runtime-warning 首击可能已在后台触发重连但弹窗仍停留 [open]，需要补点关闭
+      for (let k = 0; k < 2 && !shouldStop(); k++) {
+        const stillOpen = findChangeConfirmDialog();
+        if (!stillOpen) break;
+        await confirmDialog(stillOpen, 'ok', { waitMs: 500 });
+      }
+      await waitFor(() => isDialogClosed(dlg), 2000, 60);
       await waitFor(switched, 10_000, 80);
     }
+
+    await dismissFallback();
 
     if (isConnected() && !isConnecting() && !RE.g4.test(statusText()) && !getBlocker()) {
       console.warn('[G4] 保存 G4 后旧非 G4 运行时未自动切换，兜底释放...');
@@ -585,10 +623,11 @@ await(async () => {
         if (RE.unavailable.test(deepText(dlg))) return { dlg };
       }
 
+      const connFb = getConnectingFallback();
+      if (connFb) return { fallback: connFb, connecting: true };
+
       const fb = fallbackSnackbar();
-      if (fb && (isConnected() || (statusText() && !RE.g4.test(statusText())))) {
-        return { fallback: deepText(fb) };
-      }
+      if (fb) return { fallback: statusText() || deepText(fb), connecting: isConnecting() };
 
       if (isConnected()) return { connected: true };
 
@@ -617,14 +656,25 @@ await(async () => {
       return false;
     }
     if (outcome.fallback) {
-      console.log(`[G4] 检测到回退 (${statusText() || outcome.fallback})，立即切换 G4 并保存...`);
+      console.log(`[G4] 检测到回退 (${outcome.fallback})，准备立即切换 G4 并重连...`);
+      await dismissFallback();
+      if (outcome.connecting || isConnecting()) {
+        // 实测：正在连接降格 GPU 时 powerwash-current-vm 禁用、更改运行时仍为 G4 且保存无效；
+        // 等待约 1~3 秒握手进入已连接状态后，由下一轮立即改回 G4 并触发自动重连。
+        await waitFor(() => !isConnecting() || isConnected() || isDisconnected() || Boolean(getBlocker()), 15_000, 80);
+        await dismissFallback();
+        if (!getBlocker() && isConnecting()) {
+          console.warn('[G4] 降格握手超时，尝试兜底释放...');
+          await releaseRuntime();
+        }
+      }
       return false;
     }
 
     const st = (await waitFor(() => {
       if (fallbackSnackbar()) return '__FALLBACK__';
       const s = statusText();
-      return RE.accelerator.test(s) ? s : null;
+      return RE.runtimeLabel.test(s) ? s : null;
     }, 5000, 80)) || statusText();
 
     if (shouldStop()) {
@@ -641,6 +691,7 @@ await(async () => {
   const recover = async () => {
     const openChangeDlg = document.querySelector('md-dialog.change-runtime-type[open]');
     if (openChangeDlg) await confirmDialog(openChangeDlg, 'cancel');
+    await clearDisconnectDialogs();
     await closeRuntimeMenu(document.querySelector('#runtime-menu-button'));
     await waitDialogsSettled();
   };

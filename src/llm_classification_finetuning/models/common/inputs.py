@@ -41,7 +41,8 @@ class TrainingInputLoader:
 		self._processed_path = processed_path.resolve()
 		self._validation_fraction = validation_fraction
 
-	def load(self, *, include_source: bool = False) -> TrainingInputs:
+	def load(self, *, include_source: bool | None = False) -> TrainingInputs:
+		"""Load source provenance when requested. None accepts older tables without it."""
 		storage = CacheStorage(self._processed_path)
 		if not storage.exists():
 			raise ModelExecutionError(
@@ -59,13 +60,13 @@ class TrainingInputLoader:
 						"to data/processed/train_validation.parquet and run 'uv run preprocess'."
 					)
 				columns_to_load = list(self.REQUIRED_COLUMNS)
-				if include_source:
-					if "source" not in columns:
-						raise ModelExecutionError(
-							"Ranked external data selection requires a processed dataset "
-							"with a 'source' column."
-						)
+				if include_source is not False and "source" in columns:
 					columns_to_load.append("source")
+				elif include_source:
+					raise ModelExecutionError(
+						"Ranked external data selection requires a processed dataset "
+						"with a 'source' column."
+					)
 				data = pd.read_parquet(session.path, columns=columns_to_load)
 				fingerprint = _sha256(session.path)
 		except CacheCorruptionError as error:

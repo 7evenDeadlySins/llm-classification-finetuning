@@ -389,9 +389,7 @@ class AppConfig:
 		allow_tf32 = _require_boolean(gpu_section.get("allow_tf32"), "gpu.allow_tf32")
 
 		return cls(
-			cache_dir=_resolve_path(
-				working_dir, os.environ.get("CACHE_PATH", "").strip() or "cache"
-			),
+			cache_dir=resolve_cache_dir(working_dir),
 			result_dir=resolve_result_dir(working_dir),
 			data=DataConfig(
 				competition=competition,
@@ -418,6 +416,10 @@ class AppConfig:
 			SR2_Qwen3_4B_lora=SR2_Qwen3_4B_lora,
 			SR2_Qwen3_4B=SR2_Qwen3_4B,
 		)
+
+
+def resolve_cache_dir(base_dir: Path) -> Path:
+	return _resolve_path(base_dir, os.environ.get("CACHE_PATH", "").strip() or "cache")
 
 
 def resolve_result_dir(base_dir: Path) -> Path:

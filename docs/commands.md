@@ -48,9 +48,9 @@ Processed `.parquet` paths are logical (single file below 100 MiB, manifest + `.
 ## Batch validation and builds
 
 - [`scripts/validate.py`](../scripts/validate.py) runs holdout validation (`uv run model MODEL --config PATH`) and logs to `<RESULT_PATH>/logs/validate-*.log`. Does not support `warmup`.
-- [`scripts/build.py`](../scripts/build.py) runs full-data builds and standalone warmup (`uv run model MODEL --config PATH --build`) and logs to `<RESULT_PATH>/logs/build-*.log`. Does not pass `--checkpoint-tag` (sequential builds for the same model overwrite default outputs).
+- [`scripts/build.py`](../scripts/build.py) runs full-data builds and standalone warmup and logs to `<RESULT_PATH>/logs/build-*.log`. Selecting several configs for the same LoRA model adds the config stem as the checkpoint tag, e.g. `adapter_l1.pt` and `merged_l1/`. A single config uses the default names.
 
-Both scripts are configured via top-level `CONFIG_DIR` and `MODEL_CONFIGS` constants (currently `validate.py` runs `SR2-Qwen3-4B` on `l1.yaml`–`l4.yaml`; `build.py` runs `SR2-Qwen3-4B-lora` on `l1.yaml`). They run in dictionary/list order, load `.env` from the project root, stream combined output to terminal and UTF-8 log, continue past task failures, and exit `1` if any task fails.
+Set `CONFIG_DIR` and `MODEL_CONFIGS` in each script. Tasks run in selection order and share a streamed UTF-8 log. For an external-data LoRA job, the direct CLI, `ALL` and batch scripts return `75` when the session ends with work pending. Relaunch the same command. A batch stops even after publishing a final epoch if another task remains. It remembers completed predecessors. Exit `0` reports completion of the whole selection. Task failures return `1`. Direct resumable runs also write a session log under `<RESULT_PATH>/logs/`. See [checkpoint contents and recovery](caching.md#resuming-joint-training).
 
 ### Project mirror (`--data-source-root`)
 

@@ -29,6 +29,7 @@ from transformers import (
 
 from ...config import GPUConfig, LoRAModelConfig
 from ...errors import ModelExecutionError
+from ...run_session import verified_output, write_receipt
 from .heads import PAIRWISE_MLP, SR2, create_classification_head
 from .model import LoRAQwenClassifier
 
@@ -126,6 +127,7 @@ class LoRACheckpointStore:
 		*,
 		training_source_sha256: str,
 		gpu: GPUConfig,
+		joint_id: str | None = None,
 	) -> None:
 		"""Reload and validate staged CPU tensors before atomic publication."""
 		temporary_path: Path | None = None
@@ -148,6 +150,7 @@ class LoRACheckpointStore:
 						"training_source_sha256": training_source_sha256,
 						"training_gpu": asdict(gpu),
 						"created_at": datetime.now(UTC).isoformat(timespec="seconds"),
+						**({"joint_checkpoint_id": joint_id} if joint_id else {}),
 					},
 					"adapter_state_dict": adapters,
 					"head_state_dict": head,
@@ -302,6 +305,7 @@ class MergedBackboneStore:
 		model_name: str,
 		training_source_sha256: str,
 		checkpoint_path: Path,
+		joint_id: str | None = None,
 	) -> Path:
 		"""Consume the trained PEFT backbone, staging all files before replacement."""
 		staging_path: Path | None = None
@@ -345,6 +349,8 @@ class MergedBackboneStore:
 				encoding="utf-8",
 			)
 			self._validate_export(staging_path, backbone, tokenizer)
+			if joint_id:
+				write_receipt(staging_path, joint_id)
 			self._publish(staging_path)
 			staging_path = None
 			return self.path
@@ -381,6 +387,13 @@ class MergedBackboneStore:
 				)
 		if self._backup_path.exists():
 			if self.path.exists():
+				receipt = self.path / "joint_receipt.json"
+				if receipt.is_file() and verified_output(
+					self.path, json.loads(receipt.read_text("utf-8"))["checkpoint_id"]
+				):
+					# The promotion finished before the old directory was removed.
+					shutil.rmtree(self._backup_path)
+					return
 				raise ValueError(
 					f"previous merged backbone backup needs review: {self._backup_path}; "
 					f"current export: {self.path}"

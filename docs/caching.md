@@ -15,13 +15,28 @@ Training caches live under `CACHE_PATH` (default `./cache`); downloaded models u
 
 Cache compatibility and checkpoint compatibility are independent. `--refresh-cache` refreshes requested entries and mode-specific caches only. Live LoRA embeddings are never persisted.
 
+## Resuming joint training
+
+Validation and full-data builds that select real external training rows keep separate manifests under `<CACHE_PATH>/SR2_Qwen3_4B_lora_joint/{validation,build}/<checkpoint-id>/manifest.json`. This applies both to ranked selections and to full merged datasets. Kaggle-only training, including locally generated tie supplements, retains its existing epoch loop.
+
+Run the original command again to continue. The manifest matches the effective model and training configuration, base weights, tokenizer, serializer, processed data, selected rows, supplement and batch algorithm. An initial run uses the existing head-warmup cache. Once a joint snapshot exists, loading it restores adapter and head weights, AdamW, scaler, learning-rate cursor and RNG directly. `--refresh-cache` still applies to the preprocessing and warmup caches requested by the command.
+
+| Last committed point | Next launch |
+| --- | --- |
+| Optimizer group | Read the saved epoch order and train the next group. An interrupted accumulation restarts at its first micro-batch. |
+| Last update, validation pending | Evaluate the saved weights on the holdout, append the results to that epoch and end the session. |
+| Completed intermediate epoch | Start the next epoch with the saved optimizer and random state. |
+| Final epoch | Publish the saved predictions or finish the adapter and merged export. Reuse verified outputs on subsequent launches. |
+
+The manifest points to checked tensor files. An atomic manifest replacement commits each update after the new files are ready. Two rolling slots protect in-flight writes, and each epoch retains its own final snapshot, exact batch order and metrics. Validation stores its probabilities and post-evaluation RNG separately. The same manifest records the original run ID, chronological session IDs, log paths, inclusive epoch and global update ranges, actions and final output paths. A validation-only or export-only session has an empty update range.
+
 ## Hugging Face model downloads
 
 When `MODEL_PATH` is set, loaders pass it as `cache_dir` (e.g., `<MODEL_PATH>/models--Skywork--Skywork-Reward-V2-Qwen3-4B/`). With `HF_HUB_OFFLINE=1`, loaders set `local_files_only=True` and report missing files explicitly; populate caches beforehand with `HF_HUB_OFFLINE=0` (or `download.ipynb`). Weight loading logs start/end elapsed time while suppressing progress bars and `LOAD REPORT` noise. See [download defaults](getting-started.md#hugging-face-downloads).
 
 ## Shared storage and multipart files
 
-`CacheStorage` manages all four cache types and processed Parquet files using logical paths (`.sqlite3`, `.pt`, `.parquet`):
+`CacheStorage` manages cached tensors, databases and processed Parquet files using logical paths (`.sqlite3`, `.pt`, `.parquet`):
 - `< 100 MiB` (104,857,600 bytes): single file at the logical path.
 - `>= 100 MiB`: `<name>.manifest.json` + `<name>.parts/` (`000001-<sha256>.part`, max 99 MiB each). Keep manifests and all parts together.
 

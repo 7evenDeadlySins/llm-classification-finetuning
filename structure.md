@@ -83,10 +83,10 @@ Business logic stays below this layer.
 
 [scripts/validate.py](scripts/validate.py) runs batch holdout validation;
 [scripts/build.py](scripts/build.py) runs full-data builds and standalone warmup.
-Both own independent explicit model/config selection, sequential subprocesses,
-terminal/log streaming, and failure summaries. Usage belongs in
-[batch validation](docs/commands.md#batch-validation) and
-[batch builds](docs/commands.md#batch-builds).
+Each owns its model/config selection. `batch_runner.py` owns subprocesses, data
+preparation and planned session exits. `run_session.py` provides progress for
+multi-task queues, run logs, exit codes and output receipts. See
+[batch validation and builds](docs/commands.md#batch-validation-and-builds).
 
 [data/merge_external_data.py](data/merge_external_data.py) invokes the
 dedicated real-data merger without rebuilding the Kaggle holdout. It accepts
@@ -205,6 +205,7 @@ default to SR2. Retained legacy quantization/head branches are not active profil
 | --- | --- |
 | `data.py` | Canonical token/feature views, branch flattening, independent right padding, and CPU pooling positions |
 | `batching.py` | CPU loader preparation, shared tokens, global base plans, merged optimizer groups, epoch repacking, warmup training-ID/label identity context, and explicit frozen-head config/full-data preparation |
+| `joint_checkpoint.py` | Checked tensor snapshots, atomic joint progress manifest, epoch validation results and session history |
 | `heads.py` | Head factory, precision wrapper, fused subtractive L/M win projections, FP32 tie readout of clamped win sums and absolute differences, and retained legacy head definitions |
 | `model.py` | Differentiable shared backbone/adapters, config-only head initialization with lazy frozen-backbone loading on feature misses and CPU/CUDA RNG preservation, direct device loading, pooling/dtypes, head calls, and per-joint-batch checkpointing |
 | `extractor.py` | No-gradient CPU features for warmup or joint validation, optionally filling only missing branches into a shared tensor, with branch-batch progress callbacks |
@@ -246,6 +247,7 @@ defaults to `./results` and controls validation, report, and log roots.
 | `data/synthetic_tie/lmsys33k/` | Historical build supplement path (deleted locally; disabled in current presets) |
 | `<CACHE_PATH>/token_cache/`, `embedding_cache/`, `adapter_batches/plans/` | Shared token, frozen/warmup-feature, and LoRA base-plan stores |
 | `<CACHE_PATH>/SR2_Qwen3_4B_lora_warmup/` | Completed Skywork head state, shared by frozen SR2, LoRA SR2, and standalone warmup |
+| `<CACHE_PATH>/SR2_Qwen3_4B_lora_joint/{validation,build}/<id>/` | `SR2_Qwen3_4B_lora/joint_checkpoint.py` commits update cursors, epoch snapshots, metrics and session history. The trainer owns batch execution and the LoRA pipeline owns resumable publication. |
 | `models/SR2_Qwen3_4B/head[_TAG].pt` | Independent frozen SR2 head and encoding/training metadata |
 | `models/SR2_Qwen3_4B_lora/adapter[_TAG].pt` | SR2 production adapter/head |
 | `models/SR2_Qwen3_4B_lora/merged[_TAG]/` | Full LoRA-merged backbone, tokenizer, and export metadata |

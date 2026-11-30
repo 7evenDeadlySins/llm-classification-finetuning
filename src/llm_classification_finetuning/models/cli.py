@@ -15,6 +15,7 @@ from typing import NoReturn
 from ..cli_config import add_config_argument
 from ..config import AppConfig
 from ..errors import ConfigurationError, DataPreparationError
+from ..run_session import JOINT_COMPLETED, RESUME_REQUIRED, BatchProgress
 from ..timing import format_duration
 from . import MODEL_REGISTRY, ModelRegistration
 from .common import (
@@ -27,6 +28,7 @@ from .common import (
 	ModelRunResult,
 	WarmupBuildResult,
 )
+from .common.contracts import JointSessionResult
 from .warmup import WarmupModelPipeline
 
 ALL_MODELS = "ALL"
@@ -109,6 +111,7 @@ def run(arguments: Sequence[str] | None = None) -> int:
 				mode=mode,
 				refresh_cache=parsed_arguments.refresh_cache,
 				checkpoint_tag=parsed_arguments.checkpoint_tag,
+				config_path=Path(parsed_arguments.config),
 			)
 
 		registration = MODEL_REGISTRY[parsed_arguments.model]
@@ -121,6 +124,8 @@ def run(arguments: Sequence[str] | None = None) -> int:
 			checkpoint_tag=parsed_arguments.checkpoint_tag,
 		)
 		_print_result(registration.profile.selector, result)
+		if isinstance(result, JointSessionResult) and result.result is None:
+			return RESUME_REQUIRED
 		return 0
 	except DataPreparationError as error:
 		print(f"Error: {error}", file=sys.stderr)
@@ -149,7 +154,7 @@ def _run_registered_model(
 			refresh_cache=refresh_cache,
 			gpu_memory_monitor=gpu_monitor,
 		)
-		gpu_memory = gpu_monitor.snapshot()
+		gpu_memory = gpu_monitor.snapshot() if gpu_monitor.started else None
 		gpu_memory_stages = gpu_monitor.stage_peaks()
 		elapsed_seconds = perf_counter() - model_started
 		if isinstance(result, ModelRunResult):
@@ -229,6 +234,7 @@ def _run_all_models(
 	mode: ModelMode,
 	refresh_cache: bool,
 	checkpoint_tag: str | None,
+	config_path: Path,
 ) -> int:
 	"""Run configured models, preserving registry order after failures."""
 	registrations = {
@@ -241,31 +247,51 @@ def _run_all_models(
 			f"The selected configuration contains no model sections supporting {mode.value}."
 		)
 	failed_models: list[str] = []
-	for selector, registration in registrations.items():
-		print(f"Running model: {selector}", flush=True)
-		try:
-			result = _run_registered_model(
-				registration=registration,
-				config=config,
-				project_root=project_root,
-				mode=mode,
-				refresh_cache=refresh_cache,
-				checkpoint_tag=checkpoint_tag,
-			)
-			_print_result(selector, result)
-		except DataPreparationError as error:
-			print(f"Error running {selector}: {error}", file=sys.stderr)
-			failed_models.append(selector)
-		except Exception as error:  # noqa: BLE001 - continue after unexpected model failures
-			print(f"Error running {selector}:", file=sys.stderr)
-			traceback.print_exception(error)
-			failed_models.append(selector)
+	queue = BatchProgress(
+		config.cache_dir,
+		f"ALL-{mode.value}-{checkpoint_tag or ''}",
+		{selector: [config_path.name] for selector in registrations},
+		config_path.parent,
+	)
+	with queue.open():
+		for index, (selector, registration) in enumerate(registrations.items()):
+			if selector in queue.done:
+				print(f"Previously completed model: {selector}", flush=True)
+				continue
+			print(f"Running model: {selector}", flush=True)
+			try:
+				result = _run_registered_model(
+					registration=registration,
+					config=config,
+					project_root=project_root,
+					mode=mode,
+					refresh_cache=refresh_cache,
+					checkpoint_tag=checkpoint_tag,
+				)
+				_print_result(selector, result)
+				if isinstance(result, JointSessionResult):
+					if result.result is None:
+						return 1 if failed_models else RESUME_REQUIRED
+					queue.record(selector)
+					if result.worked and index + 1 < len(registrations):
+						return 1 if failed_models else RESUME_REQUIRED
+				else:
+					queue.record(selector)
+			except DataPreparationError as error:
+				print(f"Error running {selector}: {error}", file=sys.stderr)
+				failed_models.append(selector)
+			except Exception as error:  # noqa: BLE001 - continue after unexpected model failures
+				print(f"Error running {selector}:", file=sys.stderr)
+				traceback.print_exception(error)
+				failed_models.append(selector)
 
-	completed = len(registrations) - len(failed_models)
-	print(f"Completed {completed}/{len(registrations)} models.")
-	if failed_models:
-		print(f"Failed models: {', '.join(failed_models)}", file=sys.stderr)
-	return int(bool(failed_models))
+		completed = len(registrations) - len(failed_models)
+		print(f"Completed {completed}/{len(registrations)} models.")
+		if failed_models:
+			print(f"Failed models: {', '.join(failed_models)}", file=sys.stderr)
+		else:
+			queue.finish()
+		return int(bool(failed_models))
 
 
 def _selected_mode(arguments: argparse.Namespace) -> ModelMode:
@@ -275,6 +301,17 @@ def _selected_mode(arguments: argparse.Namespace) -> ModelMode:
 
 
 def _print_result(selector: str, result: ModelExecutionResult) -> None:
+	if isinstance(result, JointSessionResult):
+		if result.result is None:
+			print(
+				f"Epoch {result.epoch} saved. Waiting for resume. Checkpoint: {result.checkpoint_id}",
+				flush=True,
+			)
+			print("joint_status=resume_required", flush=True)
+			return
+		_print_result(selector, result.result)
+		print(JOINT_COMPLETED if result.worked else "joint_status=reused", flush=True)
+		return
 	if isinstance(result, WarmupBuildResult):
 		status = (
 			("Resumed" if result.epochs else "Reused")

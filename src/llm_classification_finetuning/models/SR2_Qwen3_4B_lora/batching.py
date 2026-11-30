@@ -7,6 +7,7 @@ import json
 import pickle
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -448,6 +449,50 @@ class PreparedTrainingSplit:
 		"""Report effective update sizes, with any merged group last."""
 		return None if self._sampler is None else self._sampler.group_row_counts
 
+	def epoch_order(
+		self,
+		epoch: int,
+		layout: OptimizerGroupLayout,
+		generator_state: torch.Tensor | None,
+	) -> dict[str, Any]:
+		"""Materialize the loader's exact index stream without fetching examples."""
+		self.set_epoch(epoch)
+		generator = self.loader.generator
+		if generator_state is not None:
+			generator.set_state(generator_state)
+		# DataLoader draws its worker base seed on iterator construction. Persistent
+		# workers reuse the iterator after epoch zero. RandomSampler shares this RNG.
+		if epoch == 0 or not self.loader.persistent_workers:
+			torch.empty((), dtype=torch.int64).random_(generator=generator)
+		batches = iter(self.loader.batch_sampler)
+		groups = []
+		for expected in layout.row_counts:
+			group = []
+			rows = 0
+			while rows < expected:
+				batch = tuple(next(batches))
+				if not batch:
+					raise ModelExecutionError("Empty micro-batch in joint epoch order.")
+				group.append(batch)
+				rows += len(batch)
+			if rows != expected:
+				raise ModelExecutionError("A micro-batch crossed its optimizer group.")
+			groups.append(tuple(group))
+		if next(batches, None) is not None:
+			raise ModelExecutionError("Joint epoch order exceeds the training set.")
+		return {"groups": groups, "generator": generator.get_state()}
+
+	def remaining_loader(self, groups: list, cursor: int) -> DataLoader:
+		"""Prefetch only uncommitted groups using a private worker generator."""
+		return DataLoader(
+			self.loader.dataset,
+			batch_sampler=[batch for group in groups[cursor:] for batch in group],
+			collate_fn=self.loader.collate_fn,
+			num_workers=self.loader.num_workers,
+			pin_memory=self.loader.pin_memory,
+			generator=torch.Generator().manual_seed(0),
+		)
+
 
 class _BatchCache:
 	"""Read optional cache entries and atomically publish complete CPU payloads."""
@@ -507,6 +552,7 @@ class LoRATrainingBatchRepository:
 	"""Prepare holdout/build loaders without model weights or CUDA setup."""
 
 	PLAN_SCHEMA_VERSION = 4
+	PACKING_VERSION = _GlobalBatchPlanner.VERSION
 
 	def __init__(
 		self,
@@ -522,6 +568,7 @@ class LoRATrainingBatchRepository:
 		model_label: str = "LoRA",
 		backbone_hidden_size: int | None = None,
 		local_weights_sha256: str | None = None,
+		defer_tokens: bool = False,
 		warmup_only: bool = False,
 		allow_full_data: bool = False,
 	) -> None:
@@ -547,13 +594,20 @@ class LoRATrainingBatchRepository:
 		self.token_cache = token_cache
 		self._refresh_cache = refresh_cache
 		self._plans: dict[str, dict[str, Any]] = {}
-		self.tokens = PairwiseTokenStore(
-			data.canonical_texts,
-			token_cache,
-			revision=base_revision,
-			max_length=config.max_length,
-			refresh_cache=refresh_cache,
-			max_length_field=f"{model_key}.max_length",
+		self._model_key = model_key
+		if not defer_tokens:
+			# Public CPU preparation populates the cache before returning.
+			_ = self.tokens
+
+	@cached_property
+	def tokens(self) -> PairwiseTokenStore:
+		return PairwiseTokenStore(
+			self.data.canonical_texts,
+			self.token_cache,
+			revision=self.base_revision,
+			max_length=self._config.max_length,
+			refresh_cache=self._refresh_cache,
+			max_length_field=f"{self._model_key}.max_length",
 		)
 
 	@classmethod
@@ -566,6 +620,7 @@ class LoRATrainingBatchRepository:
 		warmup_only: bool = False,
 		head_only_config: WarmupModelConfig | None = None,
 		include_build_supplement: bool = False,
+		defer_joint_tokens: bool = False,
 	) -> LoRATrainingBatchRepository:
 		"""Load data and canonical tokens once, preparing split plans on demand."""
 		profile = profile or PROFILE
@@ -626,10 +681,15 @@ class LoRATrainingBatchRepository:
 				data=data,
 				serializer_version=repository.serializer_version,
 				base_revision=revision,
+				defer_tokens=defer_joint_tokens and data.has_external_training,
 				backbone_hidden_size=int(base_config.hidden_size),
 				local_weights_sha256=(
 					LocalBackboneFingerprint.compute(Path(model.model_name))
-					if (warmup_only or model.warmup_build_epochs)
+					if (
+						warmup_only
+						or model.warmup_build_epochs
+						or data.has_external_training
+					)
 					and Path(model.model_name).is_dir()
 					else None
 				),
@@ -750,6 +810,15 @@ class LoRATrainingBatchRepository:
 			tokenizer_key=self.token_cache.tokenizer_key,
 			training_supplement_sha256=self.data.supplement_fingerprint,
 		)
+
+	@property
+	def backbone_identity(self) -> str:
+		identity = self.base_revision or self._local_weights_sha256
+		if not identity:
+			raise ModelExecutionError(
+				"Cannot identify the backbone for joint training."
+			)
+		return identity
 
 	@staticmethod
 	def _ids_key(ids: pd.Series) -> str:

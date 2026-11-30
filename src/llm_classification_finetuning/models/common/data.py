@@ -39,6 +39,7 @@ class ModelData:
 	canonical_texts: tuple[PairwiseText, ...]
 	fingerprint: str
 	supplement_fingerprint: str | None = None
+	has_external_training: bool = False
 
 
 class ConversationSerializer:
@@ -184,7 +185,9 @@ class ModelDataRepository:
 
 	def load(self, *, include_build_supplement: bool = False) -> ModelData:
 		"""Return validated references, canonical texts, and a training-data fingerprint."""
-		inputs = self._loader.load(include_source=self._external_rank_path is not None)
+		inputs = self._loader.load(
+			include_source=True if self._external_rank_path is not None else None
+		)
 		selected = inputs
 		if self._external_rank_path is not None:
 			selected = RankedExternalSelector(self._external_rank_path).select(
@@ -193,6 +196,15 @@ class ModelDataRepository:
 				load_token_totals=self._external_token_totals,
 			)
 		data = selected.data
+		has_external = False
+		if "source" in data:
+			source = data["source"]
+			external = source.notna() & ~source.isin(
+				("kaggle", "synthetic_tie", "tie_duplicate", "")
+			)
+			if not include_build_supplement:
+				external &= data["split"].eq("train")
+			has_external = bool(external.any())
 		fingerprint = selected.fingerprint
 		supplement_fingerprint = None
 		scope = "build" if include_build_supplement else "train"
@@ -221,6 +233,7 @@ class ModelDataRepository:
 			canonical_texts=self._serialize(data),
 			fingerprint=fingerprint,
 			supplement_fingerprint=supplement_fingerprint,
+			has_external_training=has_external,
 		)
 
 	def _external_token_totals(self, rows: pd.DataFrame, fingerprint: str) -> pd.Series:

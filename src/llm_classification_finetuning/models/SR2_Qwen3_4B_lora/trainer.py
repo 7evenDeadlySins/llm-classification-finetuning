@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import gc
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, nullcontext, suppress
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from itertools import count
 from pathlib import Path
 from time import perf_counter
@@ -52,9 +52,15 @@ from .data import (
 	PairwiseFeatureStore,
 )
 from .extractor import LoRAEmbeddingExtractor
+from .joint_checkpoint import JointCheckpoint
 from .model import LoRAQwenClassifier
 from .profile import PROFILE
-from .warmup_cache import HeadWarmupCache, WarmupCacheContext, WarmupCacheEntry
+from .warmup_cache import (
+	HeadWarmupCache,
+	WarmupCacheContext,
+	WarmupCacheEntry,
+	restore_rng,
+)
 from .warmup_feature_cache import WarmupFeatureCache
 
 
@@ -117,6 +123,15 @@ class _CosineLearningRateSchedule:
 		self._total_steps = total_steps
 		self._delay_steps = delay_steps
 		self._step_index = 0
+
+	@property
+	def consumed(self) -> int:
+		return self._step_index
+
+	def restore(self, consumed: int) -> None:
+		if not 0 <= consumed <= self._total_steps:
+			raise ModelExecutionError("Invalid joint learning rate cursor.")
+		self._step_index = consumed
 
 	def step(self) -> None:
 		"""Apply the current update's rate before the optimizer attempts its step."""
@@ -443,6 +458,7 @@ class LoRATrainer:
 		description: str = "Build",
 		progress: TrainingProgress | None = None,
 		warmup_cache_entry: WarmupCacheEntry | None = None,
+		joint: JointCheckpoint | None = None,
 		early_stopping: int | None = None,
 		plateau_factor: float = 0.95,
 		plateau_patience: int = 2,
@@ -503,11 +519,19 @@ class LoRATrainer:
 				"Warmup cache context does not match the model backbone."
 			)
 		entry = None
-		if early_stopping is None and warmup_epochs and context is not None:
+		resume_joint = joint is not None and joint.phase != "warmup"
+		if (
+			not resume_joint
+			and early_stopping is None
+			and warmup_epochs
+			and context is not None
+		):
 			entry = warmup_cache_entry or self._prepare_warmup(context, seed=seed)
 		warmup_cache_entry = None
 		reused_warmup = entry is not None and entry.state is not None
 		completed_warmup_epochs = entry.completed_epochs if entry is not None else 0
+		if resume_joint:
+			completed_warmup_epochs = warmup_epochs
 		remaining_warmup_epochs = warmup_epochs - completed_warmup_epochs
 		mode = (
 			"validation"
@@ -692,7 +716,7 @@ class LoRATrainer:
 		epochs = (
 			count(first_epoch)
 			if early_stopping is not None
-			else range(first_epoch, total_epochs + 1)
+			else range(first_epoch, (warmup_epochs if joint else total_epochs) + 1)
 		)
 		for epoch in epochs:
 			epoch_started = self._timestamp()
@@ -741,14 +765,7 @@ class LoRATrainer:
 					self._config.training_batch_size
 					* self._config.gradient_accumulation_steps,
 				)
-				lr_schedule = _CosineLearningRateSchedule(
-					optimizer,
-					learning_rate=self._config.learning_rate,
-					min_lr_ratio=self._config.min_lr_ratio,
-					total_steps=joint_layout.update_count * self._config.epochs,
-					delay_steps=joint_layout.update_count
-					* min(self._config.lr_decay_delay_epochs, self._config.epochs),
-				)
+				lr_schedule = self._joint_schedule(optimizer, joint_layout)
 				if validation is not None:
 					joint_validation_loader = self._create_extraction_loader(
 						validation["id"].drop_duplicates(),
@@ -924,6 +941,20 @@ class LoRATrainer:
 					f"source_precision={self._gpu.precision}; {self._warmup_cache.path(entry)}",
 					flush=True,
 				)
+		if joint is not None:
+			del loader, warmup_training, warmup_validation, probabilities
+			if not resume_joint:
+				joint.state["warmup_metrics"] = [asdict(item) for item in metrics]
+				joint.state["warmup_losses"] = losses.copy()
+			probabilities = self._joint_session(
+				model, training, records, validation, optimizer, scaler, joint, progress
+			)
+			losses = joint.state["warmup_losses"] + [
+				item["training_loss"] for item in joint.state["epochs"]
+			]
+			executed_warmup_epochs = len(joint.state["warmup_losses"])
+			executed_joint_epochs = len(joint.state["epochs"])
+			metrics = self.joint_metrics(joint)
 		return LoRATrainingHistory(
 			training_losses=tuple(losses),
 			epochs=tuple(metrics),
@@ -941,6 +972,194 @@ class LoRATrainer:
 			if plateau_lr_schedule is not None
 			else None,
 		)
+
+	@staticmethod
+	def joint_metrics(joint: JointCheckpoint) -> list[EpochMetrics]:
+		metrics = [EpochMetrics(**item) for item in joint.state["warmup_metrics"]]
+		for item in joint.state["epochs"]:
+			if "validation_loss" in item:
+				metrics.append(
+					EpochMetrics(
+						epoch=item["epoch"]
+						+ joint.identity["training"]["warmup_build_epochs"],
+						training_loss=item["training_loss"],
+						last_step_training_loss=item["last_step_training_loss"],
+						validation_loss=item["validation_loss"],
+						training_time_seconds=item["training_time_seconds"],
+						validation_time_seconds=item["validation_time_seconds"],
+						total_time_seconds=item["training_time_seconds"]
+						+ item["validation_time_seconds"],
+						t=item["t"],
+					)
+				)
+		return metrics
+
+	def _joint_schedule(
+		self, optimizer: AdamW, layout: OptimizerGroupLayout
+	) -> _CosineLearningRateSchedule:
+		config = self._config
+		return _CosineLearningRateSchedule(
+			optimizer,
+			learning_rate=config.learning_rate,
+			min_lr_ratio=config.min_lr_ratio,
+			total_steps=layout.update_count * config.epochs,
+			delay_steps=layout.update_count
+			* min(config.lr_decay_delay_epochs, config.epochs),
+		)
+
+	def _joint_session(
+		self,
+		model: LoRAQwenClassifier,
+		training: PreparedTrainingSplit,
+		records: tuple[PairwiseText, ...],
+		validation: pd.DataFrame | None,
+		optimizer: AdamW,
+		scaler: torch.amp.GradScaler,
+		joint: JointCheckpoint,
+		progress: TrainingProgress,
+	) -> np.ndarray | None:
+		config = self._config
+		layout = OptimizerGroupLayout(
+			len(training.reference),
+			config.training_batch_size * config.gradient_accumulation_steps,
+		)
+		schedule = self._joint_schedule(optimizer, layout)
+		state = joint.state
+		names = {id(parameter): name for name, parameter in model.named_parameters()}
+		groups = [
+			[names[id(parameter)] for parameter in group["params"]]
+			for group in optimizer.param_groups
+		]
+		if joint.phase == "warmup":
+			optimizer.state.clear()
+			_set_group_learning_rates(optimizer.param_groups, config.learning_rate)
+			state["optimizer_parameters"] = groups
+		else:
+			if groups != state["optimizer_parameters"]:
+				raise ModelExecutionError(
+					"Joint optimizer parameter order has changed."
+				)
+			payload = joint.load_blob(state["weights"])
+			joint.load_weights(model, payload)
+			if joint.phase != "pending_validation":
+				optimizer.load_state_dict(payload["optimizer"])
+				scaler.load_state_dict(payload["scaler"])
+				schedule.restore(payload["step"])
+			restore_rng(payload["rng"], model.device)
+			del payload
+		if joint.phase in {"warmup", "epoch_complete"}:
+			epoch = state["epoch"] + 1
+			previous_generator = None
+			if epoch > 1:
+				previous_generator = joint.load_blob(state["order"])["generator"]
+				if validation is not None:
+					restore_rng(
+						joint.load_blob(state["epochs"][-1]["validation"])["rng"],
+						model.device,
+					)
+			order = training.epoch_order(epoch - 1, layout, previous_generator)
+			state["order"] = joint.save_blob(f"epoch-{epoch:04d}-order.pt", order)
+			joint.save_update(
+				model,
+				optimizer,
+				scaler,
+				schedule.consumed,
+				epoch=epoch,
+				update=0,
+				rows=0,
+				loss_sum=0.0,
+				last_loss=0.0,
+				elapsed=0.0,
+				final=False,
+			)
+		else:
+			epoch = state["epoch"]
+			order = (
+				joint.load_blob(state["order"]) if joint.phase == "training" else None
+			)
+		label = f"Joint epoch {epoch}/{config.epochs}"
+		if joint.phase == "training":
+			cursor = state["update"]
+			if schedule.consumed != (epoch - 1) * layout.update_count + cursor:
+				raise ModelExecutionError("Joint schedule and update cursors disagree.")
+			loader = training.remaining_loader(order["groups"], cursor)
+			progress.start_stage(stage=label, total_steps=layout.update_count - cursor)
+			prior_seconds = state["training_seconds"]
+			start = self._timestamp()
+
+			def commit_group(update, rows, loss_sum, last_loss):
+				joint.save_update(
+					model,
+					optimizer,
+					scaler,
+					schedule.consumed,
+					epoch=epoch,
+					update=update,
+					rows=rows,
+					loss_sum=loss_sum,
+					last_loss=last_loss,
+					elapsed=prior_seconds + self._timestamp() - start,
+					final=update == layout.update_count,
+				)
+
+			with self._memory_stage("training"):
+				self._train_epoch(
+					model,
+					loader,
+					optimizer,
+					scaler,
+					lr_schedule=schedule,
+					progress=progress,
+					description=label,
+					start_group=cursor,
+					initial_rows=state["rows"],
+					initial_loss=state["loss_sum"],
+					on_group=commit_group,
+				)
+			progress.finish_stage(label)
+		probabilities = None
+		if joint.phase == "pending_validation":
+			if validation is None:
+				raise ModelExecutionError(
+					"A pending joint validation requires holdout rows."
+				)
+			joint.action("validation", epoch)
+			joint.commit()
+			start = self._timestamp()
+			extraction = self._create_extraction_loader(
+				validation["id"].drop_duplicates(),
+				records,
+				seed=config.random_state,
+				extraction_budget=config.extraction_budget,
+			)
+			progress.start_stage(
+				stage=f"{label} validation",
+				total_steps=len(extraction)
+				+ math.ceil(len(validation) / self._head_inference_batch_size),
+			)
+			with self._memory_stage("validation"):
+				loss, probabilities = self.evaluate(
+					model,
+					validation,
+					records,
+					extraction_loader=extraction,
+					progress=progress,
+					description=label,
+				)
+			joint.finish_validation(
+				model,
+				validation["id"].to_numpy(dtype=np.int64, copy=True),
+				probabilities,
+				loss,
+				self._timestamp() - start,
+			)
+			progress.finish_stage(label)
+		last = state["epochs"][-1]
+		message = f"{label}: train_loss={last['training_loss']:.6f} last_step_training_loss={last['last_step_training_loss']:.6f}"
+		if "validation_loss" in last:
+			message += f" validation_loss={last['validation_loss']:.6f}"
+		print(message, flush=True)
+		return probabilities
 
 	def _prepare_warmup(
 		self, context: WarmupCacheContext | None, *, seed: int
@@ -983,6 +1202,10 @@ class LoRATrainer:
 		progress: TrainingProgress | None = None,
 		description: str = "Build",
 		progress_stage: str | None = None,
+		start_group: int = 0,
+		initial_rows: int = 0,
+		initial_loss: float = 0.0,
+		on_group: Callable[[int, int, float, float], None] | None = None,
 	) -> _EpochTrainingLosses:
 		"""Optimize one epoch and report its average and last optimizer-group loss."""
 		criterion = self._warmup_criterion if head_only else self._criterion
@@ -997,13 +1220,15 @@ class LoRATrainer:
 			* self._config.gradient_accumulation_steps
 		)
 		total_rows = len(loader.dataset)
-		loss_total = torch.zeros((), device=self._device, dtype=torch.float64)
+		loss_total = torch.full(
+			(), initial_loss, device=self._device, dtype=torch.float64
+		)
 		group_loss_total = torch.zeros_like(loss_total)
 		finite_losses = torch.ones((), device=self._device, dtype=torch.bool)
 		trainable_parameters = [
 			parameter for parameter in model.parameters() if parameter.requires_grad
 		]
-		rows_total = 0
+		rows_total = initial_rows
 		group_rows = 0
 		group_processed = 0
 		layout = OptimizerGroupLayout(total_rows, effective_batch_size)
@@ -1014,7 +1239,12 @@ class LoRATrainer:
 			raise RuntimeError(
 				f"A {self._model_label} batch plan has invalid optimizer-group sizes."
 			)
-		planned_groups = iter(optimizer_group_rows)
+		if sum(optimizer_group_rows[:start_group]) != initial_rows:
+			raise ModelExecutionError(
+				"Committed row count disagrees with joint batch order."
+			)
+		planned_groups = iter(optimizer_group_rows[start_group:])
+		consumed = start_group
 		for batch in loader:
 			if group_processed == 0:
 				group_rows = next(planned_groups, 0)
@@ -1065,6 +1295,14 @@ class LoRATrainer:
 				scaler.update()
 				optimizer.zero_grad(set_to_none=True)
 				group_processed = 0
+				consumed += 1
+				if on_group is not None:
+					on_group(
+						consumed,
+						rows_total,
+						loss_total.item(),
+						group_loss_total.item() / group_rows,
+					)
 				if progress is not None:
 					# A consumed group advances progress even if FP16 skips its update.
 					progress.advance(

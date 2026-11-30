@@ -115,6 +115,30 @@ class CacheStorage:
 		"""Report logical presence; actual integrity is checked under the read lock."""
 		return self.manifest_path.is_file() or self.path.is_file()
 
+	@staticmethod
+	@contextmanager
+	def writer_lock(path: Path) -> Iterator[None]:
+		"""Keep one writer for the lifetime of a checkpoint or output transaction."""
+		path.parent.mkdir(parents=True, exist_ok=True)
+		with path.open("a+b") as handle:
+			if handle.seek(0, os.SEEK_END) == 0:
+				handle.write(b"\0")
+				handle.flush()
+			try:
+				CacheStorage._file_lock(handle, unlock=False)
+			except OSError as error:
+				if error.errno in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+					# Some mounted stores do not implement flock. Still serialize
+					# local processes using the same OS-backed lock as cache blobs.
+					with CacheStorage(path)._lock():
+						yield
+					return
+				raise OSError(f"Cannot acquire writer lock {path}: {error}") from error
+			try:
+				yield
+			finally:
+				CacheStorage._file_lock(handle, unlock=True)
+
 	def missing_components(self) -> tuple[Path, ...]:
 		"""List absent or wrong-sized files without reconstructing or archiving data."""
 		with self._lock():

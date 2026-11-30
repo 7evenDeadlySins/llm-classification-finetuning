@@ -16,8 +16,10 @@ import yaml
 
 from ...config import LORA_WARMUP_FIELDS, AppConfig, LoRAModelConfig, SR2ModelConfig
 from ...errors import ModelExecutionError
+from ...run_session import write_receipt
 from ...timing import format_duration
 from ..profile import ModelProfile
+from .cache_storage import staged_output_directory
 from .hardware import GPUMemoryPeak
 from .model import PairwiseClassificationHead
 from .trainer import ValidationTrainingResult
@@ -39,13 +41,18 @@ class ModelResultPublisher:
 		profile: ModelProfile,
 		*,
 		prediction_aggregation: str | None = None,
+		output_dir: Path | None = None,
+		checkpoint_id: str | None = None,
+		run_metrics: dict | None = None,
 	) -> tuple[Path, float, int]:
 		"""Publish validation probabilities, metrics, and the used config together."""
 		model_config = profile.resolve_config(config)
 		generated_at = datetime.now(UTC).astimezone()
-		run_name = generated_at.strftime(f"{self._result_prefix}-%Y%m%d-%H%M%S")
-		output_dir = self._results_root / run_name
-		if output_dir.exists():
+		output_dir = output_dir or self._results_root / generated_at.strftime(
+			f"{self._result_prefix}-%Y%m%d-%H%M%S"
+		)
+		run_name = output_dir.name
+		if output_dir.exists() and checkpoint_id is None:
 			raise ModelExecutionError(
 				f"Model result directory already exists for this second: {output_dir}"
 			)
@@ -117,6 +124,8 @@ class ModelResultPublisher:
 		}
 		if prediction_aggregation is not None:
 			metrics["prediction_aggregation"] = prediction_aggregation
+		if run_metrics:
+			metrics.update(run_metrics)
 		if isinstance(model_config, SR2ModelConfig):
 			metrics["executed_training_epochs"] = len(result.epochs)
 		if result.best_epoch is not None:
@@ -132,10 +141,15 @@ class ModelResultPublisher:
 				"validation_time": format_duration(evaluation.validation_time_seconds),
 			}
 		try:
-			self._results_root.mkdir(parents=True, exist_ok=True)
-			with tempfile.TemporaryDirectory(
-				dir=self._results_root, prefix=f".{self._result_prefix}-"
-			) as temporary_dir:
+			output_dir.parent.mkdir(parents=True, exist_ok=True)
+			staging = (
+				staged_output_directory(output_dir)
+				if checkpoint_id
+				else tempfile.TemporaryDirectory(
+					dir=output_dir.parent, prefix=f".{self._result_prefix}-"
+				)
+			)
+			with staging as temporary_dir:
 				staging_dir = Path(temporary_dir)
 				frame = pd.DataFrame(
 					{
@@ -160,7 +174,10 @@ class ModelResultPublisher:
 					),
 					encoding="utf-8",
 				)
-				os.replace(staging_dir, output_dir)
+				if checkpoint_id:
+					write_receipt(staging_dir, checkpoint_id)
+				else:
+					os.replace(staging_dir, output_dir)
 		except ModelExecutionError:
 			raise
 		except Exception as error:

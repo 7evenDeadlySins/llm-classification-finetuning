@@ -62,7 +62,19 @@ class WarmupBuildResult:
 	validation_loss: float
 
 
-ModelExecutionResult = ModelRunResult | ModelBuildResult | WarmupBuildResult
+@dataclass(frozen=True, slots=True)
+class JointSessionResult:
+	"""An epoch boundary or a verified final output, including cache-only hits."""
+
+	checkpoint_id: str
+	epoch: int
+	worked: bool
+	result: ModelRunResult | ModelBuildResult | None
+
+
+ModelExecutionResult = (
+	ModelRunResult | ModelBuildResult | WarmupBuildResult | JointSessionResult
+)
 
 
 class ModelPipelineInterface(Protocol):

@@ -11,6 +11,8 @@ The project provides a frozen prompt-grouped holdout, frozen and LoRA Skywork cl
 3. [Validate a model and inspect its report](docs/models.md).
 4. [Build a full-data checkpoint and export the trained backbone](docs/models.md#full-data-builds).
 
+LoRA runs that train on real external rows save every joint optimizer update. Each launch finishes one joint epoch. Exit status `75` means the epoch is saved and the same command should be run again. Status `0` means the validation results or full-data model are available. See [resuming joint training](docs/caching.md#resuming-joint-training).
+
 For browser-based Colab runs (`!validate.ipynb`), see the [Colab G4 validation workflow](docs/colab.md#run-holdout-validation-on-colab-g4). For Kaggle submissions, see the [Kaggle submission notebook](docs/kaggle-submission.md).
 
 ## Datasets and presets

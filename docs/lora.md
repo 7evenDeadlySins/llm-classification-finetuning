@@ -103,6 +103,8 @@ Oversized single samples still run alone; never lower `max_length` to fix OOM.
 
 ## Checkpoints
 
+For real external training data, both validation and build commit a resumable joint checkpoint after every optimizer group. The final update commits the epoch's train metrics before holdout evaluation starts. See [resuming joint training](caching.md#resuming-joint-training) for retention, session logs and restart behavior.
+
 `--build` prepares CPU inputs/plans and probes both output paths before CUDA setup, then atomically writes `models/SR2_Qwen3_4B_lora/adapter[_TAG].pt` (adapters + FP32 head + compatibility metadata, no base weights or optimizer state) after CPU readback validation.
 
 ### Merged backbone export
