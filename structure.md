@@ -120,7 +120,8 @@ Paths are relative to `src/llm_classification_finetuning/`. Package `__init__.py
 | Module | Owns |
 | --- | --- |
 | `data.py`, `batching.py` | Branch flattening/right-padding, CPU loader prep, global base plans, merged optimizer groups, and epoch repacking |
-| `heads.py`, `model.py` | Swap-equivariant SR2 head (`swap_equivariant_abs_diff_v10`), differentiable shared backbone/adapters, lazy frozen backbone loading, and per-batch checkpointing |
+| `heads.py`, `model.py` | Swap-equivariant SR2 head (`swap_equivariant_abs_diff_v10`), differentiable shared backbone/adapters, lazy frozen backbone loading, and application of the same checkpoint prefix to both branches |
+| `checkpointing.py` | Joint micro-batch checkpoint depth, decoder boundary measurements, and device-local calibration against the forward/backward peak at the token threshold |
 | `extractor.py`, `warmup_feature_cache.py` | Adapter-free feature extraction and shared embedding-cache reuse across frozen SR2 and warmup |
 | `trainer.py` | Frozen-head validation, exponential warmup/build, cosine joint training, shuffle replay, and memory intervals |
 | `warmup_cache.py`, `joint_checkpoint.py` | Completed warmup state persistence and per-update joint checkpoints. `JointCheckpoint` owns the ordered Colab Drive writer and drains it before releasing the session lock. |

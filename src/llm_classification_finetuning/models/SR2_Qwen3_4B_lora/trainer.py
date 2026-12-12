@@ -1274,20 +1274,27 @@ class LoRATrainer:
 				features, labels = batch
 				features = features.to(self._device, non_blocking=True)
 				labels = labels.to(self._device, non_blocking=True)
-				encodings = (features[:, 0], features[:, 1])
+				encoding_context = nullcontext((features[:, 0], features[:, 1]))
 			else:
 				labels = batch.labels.to(self._device, non_blocking=True)
-				encodings = model.encode(batch)
-			if self._config.ab_swap == "inf":
-				log_probabilities = ABSwapAverager.log_probabilities(
-					model.classifier, *encodings
+				encoding_context = model.batch_encodings(
+					batch,
+					accumulating=group_processed > 0,
+					monitor=self._gpu_memory_monitor,
 				)
-				loss_sum = criterion.from_log_probabilities(log_probabilities, labels)
-			else:
-				logits = model.classifier(*encodings)
-				loss_sum = criterion(logits, labels)
-			finite_losses.logical_and_(torch.isfinite(loss_sum.detach()))
-			scaler.scale(loss_sum / group_rows).backward()
+			with encoding_context as encodings:
+				if self._config.ab_swap == "inf":
+					log_probabilities = ABSwapAverager.log_probabilities(
+						model.classifier, *encodings
+					)
+					loss_sum = criterion.from_log_probabilities(
+						log_probabilities, labels
+					)
+				else:
+					logits = model.classifier(*encodings)
+					loss_sum = criterion(logits, labels)
+				finite_losses.logical_and_(torch.isfinite(loss_sum.detach()))
+				scaler.scale(loss_sum / group_rows).backward()
 			loss_total.add_(loss_sum.detach())
 			group_loss_total.add_(loss_sum.detach())
 			rows_total += int(labels.shape[0])

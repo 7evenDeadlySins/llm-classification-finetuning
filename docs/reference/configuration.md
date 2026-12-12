@@ -152,7 +152,7 @@ Branches are sorted by descending length (ties by original index); single branch
 
 | Control | `0` | Positive value |
 | --- | --- | --- |
-| `gradient_checkpointing_threshold` | Fixed `training_batch_size` micro-batches; checkpoint all joint batches | Pack initial batches under `P <= threshold`; checkpoint only batches with `P > threshold` |
+| `gradient_checkpointing_threshold` | Fixed `training_batch_size` micro-batches with all decoder layers checkpointed | Pack initial batches under `P <= threshold`. Above the threshold, checkpoint a decoder prefix calibrated to the peak at the threshold. |
 | `gradient_checkpointing_budget` | Disable second packing pass | Merge checkpointed singletons inside each optimizer update under `P <= budget` |
 
 Here `P = rows * (longest_A + longest_B)` with independent right padding. Updates target `G = training_batch_size * gradient_accumulation_steps` rows (short tails merge into the preceding full update). When `threshold > 0`, `budget` must exceed `2 * threshold` to merge singletons; when `threshold: 0`, use `training_batch_size: 1` for singleton repacking. See [packing algorithm](lora.md#optional-token-budget-training-batches) and [memory tuning](lora.md#memory-tuning).

@@ -71,7 +71,7 @@ Retired profiles and historical formats live in [migration](docs/archive/migrati
 - [Recommended external data](docs/reference/recommended-external-data.md) — Active external sources, deduplication rules, and integration notes
 - [External training data](docs/reference/external-training-data.md) — Candidate multi-turn human preference datasets and label semantics
 - [Model workflows](docs/reference/models.md) — Validate/build frozen or LoRA SR2 and inspect build outputs
-- [LoRA training](docs/reference/lora.md) — Head math, warmup, batch packing, checkpointing, and memory tuning
+- [LoRA training](docs/reference/lora.md) — Head math, warmup, batch packing, dynamic checkpoint depth, and memory tuning
 - [Caching and Python APIs](docs/reference/caching.md) — Cache keys, multipart storage, and CPU preparation APIs
 - [Reports](docs/reference/reports.md) — Predictions, config snapshots, timings, and GPU memory peaks
 

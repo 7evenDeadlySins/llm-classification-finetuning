@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 
 import torch
 from peft import LoraConfig, TaskType, get_peft_model, prepare_model_for_kbit_training
@@ -17,7 +17,8 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
 from ...config import GPUConfig, LoRAModelConfig, WarmupModelConfig
 from ...errors import ModelExecutionError
 from ...model_storage import load_model_weights, load_pretrained
-from ..common import ABSwapAverager, GPUEnvironment
+from ..common import ABSwapAverager, GPUEnvironment, GPUMemoryMonitor
+from .checkpointing import LayerCheckpointPolicy
 from .data import BranchBatch, PairwiseBatch
 from .heads import EXPT, EXPT2, SR2, create_classification_head
 
@@ -43,10 +44,8 @@ class LoRAQwenClassifier(nn.Module):
 			raise ValueError("Standalone warmup requires a non-quantized backbone.")
 		self.warmup_only = warmup_only
 		self.head_architecture = head_architecture
-		self._gradient_checkpointing_allowed = not warmup_only
-		self._gradient_checkpointing_threshold = (
-			config.gradient_checkpointing_threshold if not warmup_only else 0
-		)
+		self._checkpoint_policy: LayerCheckpointPolicy | None = None
+		self._checkpoint_layers = 0
 		self.device = device
 		self.dtype = GPUEnvironment.PRECISION_DTYPES[gpu.precision]
 		self.feature_dtype = (
@@ -62,7 +61,6 @@ class LoRAQwenClassifier(nn.Module):
 			self.backbone = None
 			self._frozen_model_name = config.model_name
 			self._frozen_attention = gpu.attention_implementation
-			self._gradient_checkpointing_enabled = False
 			self._initialize_head(config)
 			return
 		quantization_config = (
@@ -119,8 +117,24 @@ class LoRAQwenClassifier(nn.Module):
 			for module in self.backbone.modules():
 				if isinstance(module, BaseTunerLayer):
 					module.cast_input_dtype_enabled = False
-		self._gradient_checkpointing_enabled = self.backbone.is_gradient_checkpointing
-		self._set_gradient_checkpointing(False)
+		layers = int(backbone.config.num_hidden_layers)
+		if layers <= 0 or len(backbone.layers) != layers:
+			raise ModelExecutionError(
+				"Decoder layer count disagrees with num_hidden_layers."
+			)
+		self._checkpoint_policy = LayerCheckpointPolicy(
+			config.gradient_checkpointing_threshold, layers
+		)
+		# Install the Transformers checkpoint callable once. Prefix changes only
+		# toggle layer flags and the embedding hook at the zero/nonzero boundary.
+		backbone.gradient_checkpointing_enable(
+			gradient_checkpointing_kwargs={
+				"use_reentrant": False,
+				"context_fn": self._checkpoint_contexts,
+			}
+		)
+		self._checkpoint_layers = layers
+		self._set_checkpoint_layers(0)
 		self._initialize_head(config)
 
 	def _initialize_head(self, config: WarmupModelConfig) -> None:
@@ -178,50 +192,75 @@ class LoRAQwenClassifier(nn.Module):
 		if self.warmup_only and self.backbone is not None:
 			self.backbone.eval()
 		if not mode:
-			self._set_gradient_checkpointing(False)
+			self._set_checkpoint_layers(0)
 		return self
 
-	def _set_gradient_checkpointing(self, enabled: bool) -> None:
-		"""Switch only when needed and remove input-gradient hooks when disabling."""
-		enabled = enabled and self._gradient_checkpointing_allowed
-		if enabled == self._gradient_checkpointing_enabled:
+	def _set_checkpoint_layers(self, count: int) -> None:
+		previous = self._checkpoint_layers
+		if count == previous:
 			return
-		backbone = self.backbone if self.warmup_only else self.backbone.get_base_model()
-		if enabled:
-			backbone.gradient_checkpointing_enable(
-				gradient_checkpointing_kwargs={
-					"use_reentrant": False,
-					"context_fn": self._checkpoint_contexts,
-				}
-			)
-		else:
-			backbone.gradient_checkpointing_disable()
-			# Transformers may leave these hooks installed on PEFT-wrapped backbones.
+		backbone = self.backbone.get_base_model()
+		for index in range(min(previous, count), max(previous, count)):
+			backbone.layers[index].gradient_checkpointing = index < count
+		backbone.gradient_checkpointing = count > 0
+		if count == 0:
 			backbone.disable_input_require_grads()
-		self._gradient_checkpointing_enabled = enabled
+		elif previous == 0:
+			backbone.enable_input_require_grads()
+		self._checkpoint_layers = count
 
 	def encode(self, batch: PairwiseBatch) -> tuple[Tensor, Tensor]:
 		"""Pool the last real token of each branch, retaining both gradient graphs."""
-		padded_tokens = (
-			batch.branch_a.input_ids.numel() + batch.branch_b.input_ids.numel()
-		)
-		self._set_gradient_checkpointing(
-			self.training
-			and torch.is_grad_enabled()
-			and (
-				self._gradient_checkpointing_threshold == 0
-				or padded_tokens > self._gradient_checkpointing_threshold
+		with self.batch_encodings(batch) as encodings:
+			return encodings
+
+	@contextmanager
+	def batch_encodings(
+		self,
+		batch: PairwiseBatch,
+		*,
+		accumulating: bool | None = None,
+		monitor: GPUMemoryMonitor | None = None,
+	) -> Iterator[tuple[Tensor, Tensor]]:
+		"""Select one prefix for both branches. Joint training yields through backward."""
+		policy = self._checkpoint_policy
+		count = 0
+		measurement = nullcontext()
+		if policy is not None and self.training and torch.is_grad_enabled():
+			a = batch.branch_a.input_ids.numel()
+			b = batch.branch_b.input_ids.numel()
+			tokens, longest = a + b, max(a, b)
+			count = policy.count(tokens, longest, bool(accumulating))
+			if (
+				accumulating is not None
+				and self.device.type == "cuda"
+				and policy.should_sample(count, accumulating)
+			):
+				measurement = policy.sample(
+					self.backbone.get_base_model(),
+					self.device,
+					monitor,
+					tokens=tokens,
+					longest=longest,
+					k=count,
+					accumulating=accumulating,
+				)
+		self._set_checkpoint_layers(count)
+		with measurement as hooks:
+			encodings = (
+				self.encode_branch(batch.branch_a),
+				self.encode_branch(batch.branch_b),
 			)
-		)
-		# Retain one policy for both branches and the caller's complete backward pass.
-		return self.encode_branch(batch.branch_a), self.encode_branch(batch.branch_b)
+			if hooks is not None:
+				hooks.close()
+			yield encodings
 
 	def encode_branch(self, branch: BranchBatch) -> Tensor:
 		"""Encode one batch of branches for extraction or differentiable training."""
 		if self.backbone is None:
 			self.load_frozen_backbone()
 		if not self.training or not torch.is_grad_enabled():
-			self._set_gradient_checkpointing(False)
+			self._set_checkpoint_layers(0)
 		input_device = self.backbone.get_input_embeddings().weight.device
 		input_ids = branch.input_ids.to(input_device, non_blocking=True)
 		with (

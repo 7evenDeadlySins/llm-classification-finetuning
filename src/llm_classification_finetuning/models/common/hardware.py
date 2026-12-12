@@ -104,14 +104,12 @@ class GPUMemoryMonitor:
 		if self._active_stage is not None:
 			raise ModelExecutionError("GPU memory stages cannot be nested.")
 		# Preserve loading, extraction, and other work before resetting counters.
-		self.snapshot()
-		self._reset_peaks()
+		self.begin_peak_interval()
 		self._active_stage = name
 		try:
 			yield
-			self.snapshot()
 			# The next interval contains only work outside this phase.
-			self._reset_peaks()
+			self.begin_peak_interval()
 		except BaseException:
 			# A failed CUDA operation must not be synchronized or masked by monitoring.
 			with suppress(Exception):
@@ -123,6 +121,11 @@ class GPUMemoryMonitor:
 	def stage_peaks(self) -> dict[str, GPUMemoryPeak]:
 		"""Return recorded phase maxima without GPU reads or synchronization."""
 		return self._stage_peaks.copy()
+
+	def begin_peak_interval(self) -> None:
+		"""Preserve stage and run maxima before starting a new measurement."""
+		self.snapshot()
+		self._reset_peaks()
 
 	def snapshot(self, *, synchronize: bool = True) -> GPUMemoryPeak:
 		"""Merge whole-run maxima; failed unsynchronized reads retain saved peaks."""

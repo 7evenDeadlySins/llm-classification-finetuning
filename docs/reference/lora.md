@@ -75,9 +75,17 @@ Joint validation runs backbone extraction (`extraction_budget`) to temporary CPU
 
 Joint micro-batch packing uses total padded A/B tokens `P = n * (L_A + L_B)`:
 
-- **`gradient_checkpointing_threshold: 0`:** Fixed `training_batch_size` micro-batches, all gradient-checkpointed.
+- **`gradient_checkpointing_threshold: 0`:** Fixed `training_batch_size` micro-batches, with every decoder layer checkpointed in joint training.
 - **Positive threshold:** Compares three stable ascending sorts (`(A, B)`, `(B, A)`, `(A+B, A, B)`) divided into `G`-row groups, packing rows with `P <= threshold` via the better of suffix DP and best-fit (fewest micro-batches, then lowest `P`; ties keep best-fit). Oversized pairs run alone; batches with `P > threshold` use non-reentrant gradient checkpointing on both branches through backward. Base groups are cached; each epoch shuffles full groups (`random_state + joint_epoch`) and merges any short tail into the last group.
 - **Second pass (`gradient_checkpointing_budget > 0`):** Repacks checkpointed singletons inside each finalized update under `P <= budget` (requires `budget > 2 * threshold` when `threshold > 0`, or `training_batch_size: 1` when `threshold: 0`). Never crosses update boundaries.
+
+### Dynamic checkpoint depth
+
+For a positive threshold `T`, joint training retains all decoder activations when `P <= T`. Above the threshold, both branches checkpoint the same first `k` decoder layers through backward. The initial depth is `ceil(N * (P - T) / P)`, where `N = backbone.config.num_hidden_layers`. For example, a 36-layer model starts at one layer for `P = T + 1` (when `T >= 35`), and 18 layers for `P = 2T`.
+
+Training samples the first ordinary and checkpointed micro-batches separately for fresh and accumulated gradients, then every 64th joint micro-batch. Temporary forward hooks measure live allocations at the decoder entrance, the end of the checkpointed prefix, and the final norm. The CUDA allocation peak covers both branch forwards, the head, and backward. Each sampled batch logs `P`, the longer branch's padded token count, initial and applied depth, measured and target allocated bytes, and forward/backward wall time.
+
+Within each accumulation state, the ordinary sample closest to `T` supplies the reference peak. Its token-dependent growth is scaled to `T` above the current batch's starting allocation. Once both kinds of samples exist, training chooses the smallest positive depth whose estimated peak fits. The estimate includes retained ordinary activations, checkpoint boundaries, persistent allocation growth, and temporary workspace scaled by the longer padded branch. If every estimate exceeds the target, training uses all layers. This is an empirical memory target. A new shape can exceed it, including on the first batch before calibration. Calibration restarts with each process.
 
 ## Training progress
 
