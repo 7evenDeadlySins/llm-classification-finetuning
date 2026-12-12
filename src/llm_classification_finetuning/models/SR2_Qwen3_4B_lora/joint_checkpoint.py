@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
+from copy import copy, deepcopy
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,6 +21,22 @@ from ..common.hardware import GPUMemoryMonitor
 from .warmup_cache import capture_rng
 
 
+def _cpu_snapshot(value):
+	"""Detach training tensors, including optimizer moments already on the CPU."""
+	if isinstance(value, torch.Tensor):
+		return value.detach().to(device="cpu", copy=True)
+	if isinstance(value, dict):
+		result = copy(value)
+		for key, item in value.items():
+			result[key] = _cpu_snapshot(item)
+		return result
+	if isinstance(value, list):
+		return [_cpu_snapshot(item) for item in value]
+	if isinstance(value, tuple):
+		return tuple(_cpu_snapshot(item) for item in value)
+	return deepcopy(value)
+
+
 class JointCheckpoint:
 	"""The atomically replaced manifest is the sole commit point for all blobs."""
 
@@ -29,6 +48,8 @@ class JointCheckpoint:
 		self.monitor = monitor
 		self.state: dict = {}
 		self.worked = False
+		self._writer: ThreadPoolExecutor | None = None
+		self._pending: deque[tuple[Future[dict], dict]] = deque()
 
 	@contextmanager
 	def open(self, session: RunSession, started: float):
@@ -68,7 +89,23 @@ class JointCheckpoint:
 				f"Joint checkpoint {self.key} at {self.path} origin_run_id={self.state['origin_run_id']} run_id={session.run_id} phase={self.phase} epoch={self.state['epoch']} update={self.state['update']}",
 				flush=True,
 			)
-			yield self
+			if not self.root.resolve().is_relative_to(
+				Path("/content/drive").absolute()
+			):
+				yield self
+				return
+			with ThreadPoolExecutor(
+				max_workers=1, thread_name_prefix="joint-checkpoint"
+			) as writer:
+				self._writer = writer
+				try:
+					yield self
+				finally:
+					try:
+						self._flush_updates()
+					finally:
+						self._writer = None
+						self._pending.clear()
 
 	@property
 	def phase(self) -> str:
@@ -82,6 +119,11 @@ class JointCheckpoint:
 			self.session["epoch_range"] = [span[0] if span else epoch, epoch]
 
 	def commit(self) -> None:
+		self._flush_updates()
+		self._record_commit_metadata()
+		write_json(self.path, self.state)
+
+	def _record_commit_metadata(self) -> None:
 		self.session["elapsed_seconds"] = perf_counter() - self.started
 		self.session["last_commit_at"] = datetime.now(UTC).isoformat()
 		if self.monitor and self.monitor.started:
@@ -97,7 +139,26 @@ class JointCheckpoint:
 						values[field], peaks.get(stage, {}).get(field, 0)
 					)
 				peaks[stage] = values
-		write_json(self.path, self.state)
+
+	def _finish_oldest_update(self) -> None:
+		future, ref = self._pending[0]
+		ref.update(future.result())
+		self._pending.popleft()
+
+	def _flush_updates(self) -> None:
+		while self._pending:
+			self._finish_oldest_update()
+
+	def _publish_update(
+		self, previous: Future[dict] | None, payload: dict, manifest: dict
+	) -> dict:
+		# A failed predecessor must also prevent queued writes to its rolling slot.
+		if previous is not None:
+			previous.result()
+		ref = manifest["weights"]
+		ref.update(self.save_blob(ref["file"], payload))
+		write_json(self.path, manifest)
+		return ref
 
 	def save_blob(self, name: str, payload: dict) -> dict:
 		with CacheStorage(self.root / name).open("w") as blob:
@@ -108,6 +169,7 @@ class JointCheckpoint:
 		return {"file": name, "sha256": digest}
 
 	def load_blob(self, ref: dict) -> dict:
+		self._flush_updates()
 		with CacheStorage(self.root / ref["file"]).open("r") as blob:
 			if file_digest(blob.path) != ref["sha256"]:
 				raise ModelExecutionError(
@@ -130,26 +192,28 @@ class JointCheckpoint:
 		elapsed: float,
 		final: bool,
 	) -> None:
+		while self._pending and (len(self._pending) >= 2 or self._pending[0][0].done()):
+			self._finish_oldest_update()
 		previous = self.state.get("weights", {})
 		name = f"epoch-{epoch:04d}-end.pt" if final else f"rolling-{update % 2}.pt"
 		# On a new epoch its first rolling slot may match the last startup slot.
 		if not final and name == previous.get("file"):
 			name = "rolling-1.pt" if name == "rolling-0.pt" else "rolling-0.pt"
-		ref = self.save_blob(
-			name,
-			{
-				"adapter": {
-					n: p.detach()
-					for n, p in model.backbone.named_parameters()
-					if p.requires_grad
-				},
-				"head": model.classifier.state_dict(),
-				"optimizer": optimizer.state_dict(),
-				"scaler": scaler.state_dict(),
-				"step": step,
-				"rng": capture_rng(model.device),
+		ref = {"file": name}
+		payload = {
+			"adapter": {
+				n: p.detach()
+				for n, p in model.backbone.named_parameters()
+				if p.requires_grad
 			},
-		)
+			"head": model.classifier.state_dict(),
+			"optimizer": optimizer.state_dict(),
+			"scaler": scaler.state_dict(),
+			"step": step,
+			"rng": capture_rng(model.device),
+		}
+		if self._writer is not None:
+			payload = _cpu_snapshot(payload)
 		self.state.update(
 			weights=ref,
 			epoch=epoch,
@@ -186,7 +250,17 @@ class JointCheckpoint:
 					else "epoch_complete",
 				}
 			)
-		self.commit()
+		self._record_commit_metadata()
+		if self._writer is None:
+			self._publish_update(None, payload, self.state)
+			return
+		previous_write = self._pending[-1][0] if self._pending else None
+		future = self._writer.submit(
+			self._publish_update, previous_write, payload, deepcopy(self.state)
+		)
+		self._pending.append((future, ref))
+		if final:
+			self._flush_updates()
 
 	def epoch_end_phase(self, epoch: int) -> str:
 		return (

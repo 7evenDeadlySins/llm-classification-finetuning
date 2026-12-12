@@ -30,6 +30,10 @@ Run the original command again to continue. The manifest matches the effective m
 
 The manifest points to checked tensor files. An atomic manifest replacement commits each update after the new files are ready. Two rolling slots protect in-flight writes, and each epoch retains its own final snapshot, exact batch order and metrics. Validation stores its probabilities and post-evaluation RNG separately. The same manifest records the original run ID, chronological session IDs, log paths, inclusive epoch and global update ranges, actions and final output paths. A validation-only or export-only session has an empty update range.
 
+When `CACHE_PATH` resolves under `/content/drive`, joint training in validation and build sessions copies each update's tensors to an independent CPU snapshot. One background thread serializes, checks and publishes snapshots in order. It holds at most one active and one waiting snapshot. If both slots are occupied, training waits before capturing the next update. Other cache paths save synchronously.
+
+The epoch's final update is committed before validation, export or an epoch pause. The writer also drains before releasing the session lock. A write error fails the session and prevents subsequent queued writes. After a runtime interruption, rerun the same command to replay any steps beyond the last committed manifest. Existing checkpoints use the same identity and format.
+
 ## Hugging Face model downloads
 
 When `MODEL_PATH` is set, loaders pass it as `cache_dir` (e.g., `<MODEL_PATH>/models--Skywork--Skywork-Reward-V2-Qwen3-4B/`). With `HF_HUB_OFFLINE=1`, loaders set `local_files_only=True` and report missing files explicitly; populate caches beforehand with `HF_HUB_OFFLINE=0` (or `download.ipynb`). Weight loading logs start/end elapsed time while suppressing progress bars and `LOAD REPORT` noise. See [download defaults](../guides/getting-started.md#hugging-face-downloads).

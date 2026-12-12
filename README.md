@@ -28,7 +28,7 @@ flowchart LR
     Build -- "Exit 0" --> Kaggle["Publish to Kaggle Models<br/>& run submit.ipynb (T4 x2)"]
 ```
 
-LoRA jobs on real external rows commit a resumable checkpoint after every optimizer update and intentionally pause after one joint epoch with exit status `75`. Re-running the same command or Colab notebook continues seamlessly until exit status `0` confirms all outputs are published. See [resuming joint training](docs/reference/caching.md#resuming-joint-training).
+LoRA jobs on real external rows commit a resumable checkpoint after every optimizer update. On Colab Drive, a background writer saves these updates in order while training continues. After one joint epoch is saved, the job pauses with exit status `75`. Re-run the same command or Colab notebook until exit status `0` confirms all outputs are published. See [resuming joint training](docs/reference/caching.md#resuming-joint-training).
 
 ## Datasets and presets
 

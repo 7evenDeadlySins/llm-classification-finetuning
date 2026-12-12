@@ -123,7 +123,7 @@ Paths are relative to `src/llm_classification_finetuning/`. Package `__init__.py
 | `heads.py`, `model.py` | Swap-equivariant SR2 head (`swap_equivariant_abs_diff_v10`), differentiable shared backbone/adapters, lazy frozen backbone loading, and per-batch checkpointing |
 | `extractor.py`, `warmup_feature_cache.py` | Adapter-free feature extraction and shared embedding-cache reuse across frozen SR2 and warmup |
 | `trainer.py` | Frozen-head validation, exponential warmup/build, cosine joint training, shuffle replay, and memory intervals |
-| `warmup_cache.py`, `joint_checkpoint.py` | Completed warmup state persistence and per-update resumable joint training checkpoints |
+| `warmup_cache.py`, `joint_checkpoint.py` | Completed warmup state persistence and per-update joint checkpoints. `JointCheckpoint` owns the ordered Colab Drive writer and drains it before releasing the session lock. |
 | `checkpoint.py`, `pipeline.py` | Portable adapter/head saving, merged-backbone/tokenizer export, and end-to-end LoRA validation/build pipelines |
 
 ### Reporting (`result/`)
