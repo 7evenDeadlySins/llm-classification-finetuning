@@ -1,8 +1,8 @@
 # Configuration
 
-[Documentation index](../README.md)
+[Documentation index](../../README.md)
 
-Start from [config.yaml](../config.yaml) or a complete preset in [configs/](../configs/). This reference documents parser rules and defaults; explicit preset values live in YAML.
+Start from [config.yaml](../../config.yaml) or a complete preset in [configs/](../../configs/). This reference documents parser rules and defaults; explicit preset values live in YAML.
 
 ## Configuration files and paths
 
@@ -25,7 +25,7 @@ Start from [config.yaml](../config.yaml) or a complete preset in [configs/](../c
 | `RESULT_PATH` | `./results` | Validation runs (`MODEL-<ts>/`), reports (`comprehensive/`), batch logs (`logs/`) |
 | Production checkpoints | `./models/SR2_Qwen3_4B/`, `./models/SR2_Qwen3_4B_lora/` | Frozen head or LoRA adapter/head + merged backbone |
 
-Changing storage paths affects subsequent reads/writes only (does not move files). `DATA_PATH` is unused. Batch scripts load `.env` and resolve relative paths from the project root. See [cache layout](caching.md) and [Colab persistence](colab.md).
+Changing storage paths affects subsequent reads/writes only (does not move files). `DATA_PATH` is unused. Batch scripts load `.env` and resolve relative paths from the project root. See [cache layout](caching.md) and [Colab persistence](../workflows/colab.md).
 
 ## Configuration sections
 
@@ -38,7 +38,7 @@ Changing storage paths affects subsequent reads/writes only (does not move files
 | `SR2_Qwen3_4B_lora` | Selecting `SR2-Qwen3-4B-lora` | Skywork LoRA and swap-equivariant comparison head |
 | `warmup` | `SR2_Qwen3_4B_lora` is present, or selecting `warmup --build` | Shared warmup controls and standalone warmup model |
 
-Model sections may be omitted for data/reporting or standalone warmup; `model ALL` requires at least one configured model supporting the mode (`warmup` is excluded from `ALL`). `SR2_Qwen3_4B` is independent of `warmup` and `SR2_Qwen3_4B_lora`. Retired Qwen sections are rejected; see [migration](migration.md#retired-profiles).
+Model sections may be omitted for data/reporting or standalone warmup; `model ALL` requires at least one configured model supporting the mode (`warmup` is excluded from `ALL`). `SR2_Qwen3_4B` is independent of `warmup` and `SR2_Qwen3_4B_lora`. Retired Qwen sections are rejected; see [migration](../archive/migration.md#retired-profiles).
 
 ## Required fields and defaults
 
@@ -104,7 +104,7 @@ Set top-level `t` (same indentation as `data`/`gpu`) to override the default fix
 
 **Power expressions for `learning_rate` / `build_min_lr`:** Both fields accept numeric literals or strings using `+`/`-` unary ops, parentheses, and right-associative `**` (e.g., `"10 ** -4.5"`, `"10 ** (-2 ** 2)"` = `0.0001`). Binary `+`/`-`, variables, calls, and non-positive/overflowing results are rejected without `eval`.
 
-**Rejected legacy fields:** Both SR2 sections reject `head_learning_rate`, `A/B_swap`, and `warmup_*` keys. Frozen SR2 and `warmup` reject `epochs`, `lr_decay_base`, `min_lr_ratio`, and prefixed `warmup_*` names. See [migration](migration.md).
+**Rejected legacy fields:** Both SR2 sections reject `head_learning_rate`, `A/B_swap`, and `warmup_*` keys. Frozen SR2 and `warmup` reject `epochs`, `lr_decay_base`, `min_lr_ratio`, and prefixed `warmup_*` names. See [migration](../archive/migration.md).
 
 #### Learning-rate schedules
 

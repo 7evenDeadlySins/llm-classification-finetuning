@@ -1,6 +1,6 @@
 # Agent Workflow: Model Publishing and Kaggle Submission
 
-[Documentation index](../README.md) · [Kaggle submission notebook](kaggle-submission.md) · [Colab setup](colab.md)
+[Documentation index](../../README.md) · [Kaggle submission notebook](kaggle-submission.md) · [Colab setup](colab.md)
 
 This guide defines the standard workflow for publishing trained builds (`SR2-Qwen3-4B` and `SR2-Qwen3-4B-lora`) from local storage or Google Drive to Kaggle Models and submitting to the competition.
 
@@ -20,7 +20,7 @@ flowchart LR
 
 ## 1. Pre-upload checks and auth boundaries
 
-1. **Match the build to its preset:** When [`scripts/build.py`](../scripts/build.py) runs multiple configs sequentially, local `models/` outputs are overwritten by the last run, while Drive `build-<timestamp>/` backups keep every run. Inspect [`results/logs/build-*.log`](../results/logs/) or check `created_at`, `pooling`, `head_architecture`, and `training_config.build_min_lr` inside `head.pt` / `adapter.pt` metadata against [`configs/`](../configs/).
+1. **Match the build to its preset:** When [`scripts/build.py`](../../scripts/build.py) runs multiple configs sequentially, `SR2-Qwen3-4B-lora` automatically tags each config (`adapter_<stem>.pt` and `merged_<stem>/`) and Colab external-data LoRA builds export directly to `<BUILD_OUTPUT_PATH>/build-<origin_run_id>/SR2_Qwen3_4B_lora/`. By contrast, multi-config frozen `SR2-Qwen3-4B` runs overwrite local `models/SR2_Qwen3_4B/head.pt` across tasks, while Drive `build-<timestamp>/` backups preserve completed batches. Inspect [`results/logs/build-*.log`](../../results/logs/) or check `created_at`, `pooling`, `head_architecture`, and `training_config.build_min_lr` inside `head.pt` / `adapter.pt` metadata (plus `export_metadata.json` for LoRA) against [`configs/`](../../configs/).
 2. **Respect `KAGGLE_API_TOKEN` scope:** The root `.env` token works for `kagglehub.whoami()` and `kagglehub.model_upload(...)`, but `kagglesdk` kernel/submission endpoints return `401 Unauthorized`. **Upload models via `kagglehub`, and handle notebook import, input attachment, and submission in the Kaggle web UI.**
 
 ## 2. Publish models to Kaggle Models
@@ -73,13 +73,13 @@ Reuse the preconfigured submission notebook ([`notebookf38b7506e4`](https://www.
 
 ### Environment and inputs
 
-1. **Sync notebook code:** If [`submit.ipynb`](../submit.ipynb) changed locally, run `uv run ruff format submit.ipynb` and re-import via **File -> Import Notebook**.
+1. **Sync notebook code:** If [`submit.ipynb`](../../submit.ipynb) changed locally, run `uv run ruff format submit.ipynb` and re-import via **File -> Import Notebook**.
 2. **Lock runtime settings:**
    - **Accelerator:** `GPU T4 x2`
    - **Internet:** `Off`
    - **Environment:** `Pin to original environment (2026-11-03)`
    - **Dependencies:** Keep the attached `dependencies` (`PM-144562723-...`)
-3. **Attach only one target model group (critical):** [`submit.ipynb`](../submit.ipynb) defaults `MODEL_DIR` to `sr2-qwen3-4b-lora` `V1`, falling back to scanning `/kaggle/input` for `adapter.pt` + `merged/config.json` or `head.pt` + `BASE_MODEL_DIR`. To prevent loading stale weights, **attach only one model group per submission**:
+3. **Attach only one target model group (critical):** [`submit.ipynb`](../../submit.ipynb) defaults `MODEL_DIR` to `sr2-qwen3-4b-lora` `V1`, falling back to scanning `/kaggle/input` for `adapter.pt` + `merged/config.json` or `head.pt` + `BASE_MODEL_DIR`. To prevent loading stale weights, **attach only one model group per submission**:
    - **`SR2-Qwen3-4B-lora`:** Keep competition data, `dependencies`, and the target version of `dnbide/sr2-qwen3-4b-lora` (verify the `V2`/`V3` badge); remove all other model inputs.
    - **`SR2-Qwen3-4B`:** Keep competition data, `dependencies`, the target version of `dnbide/sr2-qwen3-4b`, and `dnbide/skywork-reward-v2-qwen3-4b` (`V1`); remove `dnbide/sr2-qwen3-4b-lora`.
 

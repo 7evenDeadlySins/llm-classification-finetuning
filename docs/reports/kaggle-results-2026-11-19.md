@@ -1,18 +1,18 @@
 # Kaggle Test Results and Configuration Differences (2026-11-19)
 
-[Documentation index](../README.md) · [Kaggle submission guide](kaggle-submission.md)
+[Documentation index](../../README.md) · [Kaggle submission guide](../workflows/kaggle-submission.md)
 
-This note records Kaggle test scores and configuration differences for five full-data builds trained on `data/processed/lmsys33k/train_validation.parquet` (all `78,540` rows, no extra rank selection or supplements) using `Skywork/Skywork-Reward-V2-Qwen3-4B` (`bf16` / `sdpa`) from [l1.yaml](../configs/l1.yaml), [l2.yaml](../configs/l2.yaml), and [l3.yaml](../configs/l3.yaml).
+This note records Kaggle test scores and configuration differences for five full-data builds trained on `data/processed/lmsys33k/train_validation.parquet` (all `78,540` rows, no extra rank selection or supplements) using `Skywork/Skywork-Reward-V2-Qwen3-4B` (`bf16` / `sdpa`) from [l1.yaml](../../configs/l1.yaml), [l2.yaml](../../configs/l2.yaml), and [l3.yaml](../../configs/l3.yaml).
 
 ## Results summary
 
 | Model | Config | Key difference | Kaggle score |
 | --- | --- | --- | ---: |
-| `SR2-Qwen3-4B` | [l2.yaml](../configs/l2.yaml) | `build_min_lr = 8.1e-05` | 0.91887 |
-| `SR2-Qwen3-4B` | [l3.yaml](../configs/l3.yaml) | `build_min_lr = 9.411817e-05` | 0.92105 |
-| `SR2-Qwen3-4B-lora` | [l1.yaml](../configs/l1.yaml) | `min_lr_ratio = 0.0`, `lr_decay_delay_epochs = 0` (default) | 0.89724 |
-| `SR2-Qwen3-4B-lora` | [l2.yaml](../configs/l2.yaml) | `min_lr_ratio = 0.25`, `lr_decay_delay_epochs = 0` (default) | 0.88924 |
-| `SR2-Qwen3-4B-lora` | [l3.yaml](../configs/l3.yaml) | `min_lr_ratio = 0.0`, `lr_decay_delay_epochs = 1` | 0.88950 |
+| `SR2-Qwen3-4B` | [l2.yaml](../../configs/l2.yaml) | `build_min_lr = 8.1e-05` | 0.91887 |
+| `SR2-Qwen3-4B` | [l3.yaml](../../configs/l3.yaml) | `build_min_lr = 9.411817e-05` | 0.92105 |
+| `SR2-Qwen3-4B-lora` | [l1.yaml](../../configs/l1.yaml) | `min_lr_ratio = 0.0`, `lr_decay_delay_epochs = 0` (default) | 0.89724 |
+| `SR2-Qwen3-4B-lora` | [l2.yaml](../../configs/l2.yaml) | `min_lr_ratio = 0.25`, `lr_decay_delay_epochs = 0` (default) | 0.88924 |
+| `SR2-Qwen3-4B-lora` | [l3.yaml](../../configs/l3.yaml) | `min_lr_ratio = 0.0`, `lr_decay_delay_epochs = 1` | 0.88950 |
 
 ## Configuration comparison
 

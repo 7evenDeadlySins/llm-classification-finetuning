@@ -1,8 +1,8 @@
 # Kaggle submission notebook
 
-[Documentation index](../README.md) · [Agent upload and submission workflow](kaggle-agent-workflow.md)
+[Documentation index](../../README.md) · [Agent upload and submission workflow](kaggle-agent-workflow.md)
 
-[`submit.ipynb`](../submit.ipynb) scores the competition `test.csv` with the model written by
+[`submit.ipynb`](../../submit.ipynb) scores the competition `test.csv` with the model written by
 `model SR2-Qwen3-4B-lora --build` (`adapter.pt` + `merged/`) or `model SR2-Qwen3-4B --build`
 (`head.pt` paired with the frozen `Skywork/Skywork-Reward-V2-Qwen3-4B` backbone) and writes
 `submission.csv`. It is a **code-competition
@@ -60,7 +60,7 @@ Here `u_eff = 0.01 * softplus(u / 0.01)`. The loader restores `u` (`[1, h]`),
 `tie_bias`, and the fixed `t` buffer from v10 checkpoints. For v9 it computes
 the inference coefficient once as `1 + softplus(raw_t)`. The notebook checks
 tensor names and shapes and runs the entire head in FP32 with dropout disabled.
-See the [shared head definition](lora.md#swap-equivariant-head).
+See the [shared head definition](../reference/lora.md#swap-equivariant-head).
 
 ## Run
 

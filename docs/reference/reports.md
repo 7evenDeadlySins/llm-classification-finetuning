@@ -1,6 +1,6 @@
 # Validation reports and metrics
 
-[Documentation index](../README.md)
+[Documentation index](../../README.md)
 
 Holdout validation publishes a timestamped directory containing `validation.csv`, `metrics.json`, and `config.yaml` (builds do not). Frozen `SR2-Qwen3-4B` publishes `best_epoch` predictions; LoRA publishes final-epoch predictions.
 
@@ -58,7 +58,7 @@ Reports are staged before atomic replacement; recoverable failures restore the p
 | Historical frozen | `pairwise_mlp` | `concat_a_b_abs_diff` |
 | Historical EXPT2 | `swap_equivariant_tie_from_wins_v1` | `sum_signed_diff_abs_diff` |
 
-Intermediate historical SR2 markers (`v2`–`v8` and harmonic/discrepancy `v1`–`v4`) are preserved in existing result files and documented in [migration](migration.md).
+Intermediate historical SR2 markers (`v2`–`v8` and harmonic/discrepancy `v1`–`v4`) are preserved in existing result files and documented in [migration](../archive/migration.md).
 
 ## Timing metrics
 

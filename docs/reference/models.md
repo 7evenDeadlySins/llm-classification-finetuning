@@ -1,8 +1,8 @@
 # Model workflows
 
-[Documentation index](../README.md)
+[Documentation index](../../README.md)
 
-Use the [saved split or prepare data](getting-started.md#choose-the-data-source), then run a [configured profile](../README.md#model-profiles) on [one CUDA GPU](configuration.md#gpu-configuration).
+Use the [saved split or prepare data](../guides/getting-started.md#choose-the-data-source), then run a [configured profile](../../README.md#model-profiles) on [one CUDA GPU](configuration.md#gpu-configuration).
 
 ## Validate or build
 
@@ -64,7 +64,7 @@ tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
 
 ## Checkpoint compatibility
 
-SR2 uses `swap_equivariant_abs_diff_v10` (`cross_projected_clamped_win_sum_diff`), adapter/head schema v2, frozen-head schema v1, and warmup schema v5 (`scaled_uniform_clamped_gelu_tie_v6`). See [head definition](lora.md#swap-equivariant-head), [v10 migration](migration.md#sr2-v10-fixed-tie-coefficient), and [checkpoint checks](lora.md#checkpoints).
+SR2 uses `swap_equivariant_abs_diff_v10` (`cross_projected_clamped_win_sum_diff`), adapter/head schema v2, frozen-head schema v1, and warmup schema v5 (`scaled_uniform_clamped_gelu_tie_v6`). See [head definition](lora.md#swap-equivariant-head), [v10 migration](../archive/migration.md#sr2-v10-fixed-tie-coefficient), and [checkpoint checks](lora.md#checkpoints).
 
 ## Training progress
 
@@ -75,4 +75,4 @@ Progress logs show `model/mode/stage/epoch`, percentage, work count, and `time: 
 
 ## Retired profiles
 
-Frozen Qwen3-4B, EXPT2, older standard LoRA, EXPT, QLoRA, and Qwen3-1.7B are unregistered; see [migration](migration.md) and [structure.md](../structure.md#package-map).
+Frozen Qwen3-4B, EXPT2, older standard LoRA, EXPT, QLoRA, and Qwen3-1.7B are unregistered; see [migration](../archive/migration.md) and [structure.md](../../structure.md#package-map).

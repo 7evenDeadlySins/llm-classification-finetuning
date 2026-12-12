@@ -1,6 +1,6 @@
 # Training Data Source Audit (2026-11-17)
 
-[Documentation index](../README.md) · [Current integration rules](recommended-external-data.md)
+[Documentation index](../../README.md) · [Current integration rules](../reference/recommended-external-data.md)
 
 This audit examines the four frozen SR2 validation regressions against local real data, raw sources, synthetic supplements, and validation predictions. The added training data shows substantial distribution shifts relative to the competition set, with regressions concentrated in **distinct-response ties** and **multi-turn conversations**. The highest-priority suspects are the self-response tie supplement, 2025 Arena human (the largest training share), and HelpSteer3's preference-labeling semantics.
 

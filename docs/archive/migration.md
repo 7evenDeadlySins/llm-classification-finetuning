@@ -1,8 +1,8 @@
 # Migration from older workflows
 
-[Documentation index](../README.md)
+[Documentation index](../../README.md)
 
-Use the current [configuration reference](configuration.md) for new runs.
+Use the current [configuration reference](../reference/configuration.md) for new runs.
 These notes explain historical names and artifacts; they do not change saved
 experiments or make old checkpoints compatible with a new architecture.
 
@@ -91,7 +91,7 @@ namespaces remain unchanged. Earlier tie-from-wins v1/v2 checkpoints are rejecte
 and require rebuilding. Warmup selects new cache keys; exact parameter/moment
 structure checks also reject old states with relabeled metadata. Historical
 weights, caches, results, and configuration snapshots are not converted or edited.
-See the [current head definition](lora.md#swap-equivariant-head).
+See the [current head definition](../reference/lora.md#swap-equivariant-head).
 
 The next marker was `swap_equivariant_harmonic_discrepancy_v2`. Batched A/B
 projections and the shared win readout are retained, while the relative tie
@@ -196,7 +196,7 @@ checkpoints require rebuilding; the new architecture selects fresh warmup keys
 without editing or migrating historical artifacts. Exact head/optimizer tensor
 checks also reject the removed tie projection bias, even with relabeled metadata.
 Token, adapter-free feature, and batch-plan caches retain their existing reuse
-rules. See the [current head definition](lora.md#swap-equivariant-head).
+rules. See the [current head definition](../reference/lora.md#swap-equivariant-head).
 
 ### Archived SR2 v6 head (2026-11-09)
 
@@ -316,7 +316,7 @@ V10 uses new completed head-state cache keys for each `t`. Token, frozen
 feature, and LoRA batch-plan caches follow their existing reuse rules. Build
 again to produce a v10 checkpoint. The submission notebook also reads existing
 v9 LoRA builds using their learned coefficient for inference. See the
-[head definition](lora.md#swap-equivariant-head).
+[head definition](../reference/lora.md#swap-equivariant-head).
 
 ### Standalone SR2 warmup profile
 
@@ -328,7 +328,7 @@ settings when switching from the original Qwen backbone. Old
 `qwen3_4b_lora_EXPT2_warmup/` entries stay in place and are not read or relabeled
 as SR2 caches. Matching original training IDs, labels, and effective model/head
 settings remain required; full-data builds use both partitions and therefore a different
-warmup entry. See [warmup configuration](configuration.md#standalone-warmup).
+warmup entry. See [warmup configuration](../reference/configuration.md#standalone-warmup).
 
 ## SR2 chat-template inputs
 
@@ -336,7 +336,7 @@ The active serializer is now `sr2-qwen3-chat-template-v1`, replacing
 `aligned-prompt-newline-response-v1`. It renders alternating user/assistant
 messages with the official SR2 tokenizer, including the final assistant's
 default reasoning block, and encodes without additional special tokens.
-System messages are not supplied. See [conversation serialization](data-preparation.md#conversation-serialization).
+System messages are not supplied. See [conversation serialization](../reference/data-preparation.md#conversation-serialization).
 
 Use the current presets and run `uv run preprocess` to regenerate the grouped
 holdout and token cache. The SR2 tokenizer is pinned for preprocessing; new
@@ -377,7 +377,7 @@ attention, TF32, and A/B training mode were recorded but not enforced on load.
 Frozen checkpoints did not pin the Hub revision or fingerprint local weights.
 These artifacts remain at their original paths and require historical code to
 execute; persistent branch-cache details remain in
-[frozen embeddings](caching.md#frozen-embeddings).
+[frozen embeddings](../reference/caching.md#frozen-embeddings).
 
 ## Renamed and removed options
 
@@ -442,14 +442,14 @@ and minimum metadata fields, preserving legacy fixed-rate cache identities and
 lower-epoch continuation. Cache schema v5, token/feature/plan identities, and
 production checkpoint compatibility remain unchanged. Existing caches and
 historical configuration snapshots are preserved. See
-[learning-rate decay](lora.md#learning-rate-decay).
+[learning-rate decay](../reference/lora.md#learning-rate-decay).
 
 The historical `gradient_checkpointing_budget` used to name what is now
 `gradient_checkpointing_threshold`. The current **budget** is a separate second
 packing pass. When migrating that historical format, move its old value to the
 threshold and explicitly choose the new budget (`0` disables the second pass).
 Do not mechanically rename an already-current configuration. See
-[packing controls](configuration.md#joint-training-packing).
+[packing controls](../reference/configuration.md#joint-training-packing).
 
 Internal `warmup_extraction_budget`, `warmup_label_smoothing`, and `ab_swap` are
 not supported YAML keys. Configure their documented public fields instead.
@@ -471,7 +471,7 @@ not supported YAML keys. Configure their documented public fields instead.
 
 Model downloads use a native Hub cache under optional `MODEL_PATH`; they are
 separate from `CACHE_PATH` and the training-cache multipart policy. See
-[caching](caching.md) for current identities and recovery rules.
+[caching](../reference/caching.md) for current identities and recovery rules.
 
 ## Preserve historical results
 
@@ -488,4 +488,4 @@ uv run result RUN_NAME --config path/to/report.yaml
 
 Do not pass a snapshot with retired model sections directly to the current
 loader. Executing the retired model itself requires matching historical code;
-reporting its supported holdout outputs does not. See [reports](reports.md).
+reporting its supported holdout outputs does not. See [reports](../reference/reports.md).

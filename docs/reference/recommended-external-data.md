@@ -1,10 +1,10 @@
 # External Training Data Reference (Sources, Labels, and Integration Rules)
 
-[Documentation index](../README.md) · [Candidate external datasets](external-training-data.md)
+[Documentation index](../../README.md) · [Candidate external datasets](external-training-data.md)
 
 This document records the currently integrated external datasets from [external-training-data.md](external-training-data.md) — Arena human and Arena expert — along with the adopted processing rules and source notes. Integration does not imply proven competition gains.
 
-The 2026-11-17 [source audit](data-source-audit-2026-11-17.md) identified significant distribution shifts and corrected two source assumptions: HelpSteer3's zero scores come from rounded annotator disagreement rather than direct Arena tie votes, and Arena expert filters prompts by topic rather than using credentialed expert voters or lower-noise labels. HelpSteer3 preference was subsequently removed.
+The 2026-11-17 [source audit](../reports/data-source-audit-2026-11-17.md) identified significant distribution shifts and corrected two source assumptions: HelpSteer3's zero scores come from rounded annotator disagreement rather than direct Arena tie votes, and Arena expert filters prompts by topic rather than using credentialed expert voters or lower-noise labels. HelpSteer3 preference was subsequently removed.
 
 ## Adopted processing principles
 
@@ -59,7 +59,7 @@ The 2026-11-17 [source audit](data-source-audit-2026-11-17.md) identified signif
 
 ### 1. `lmarena-ai/arena-human-preference-140k`
 
-* **Distribution shift:** Uses the same 4-class Arena voting format, but 2025 models, languages, lengths, and multi-turn rates differ markedly from 2024 Kaggle data. See [source audit](data-source-audit-2026-11-17.md#2-training-mixture-vs-competition-data).
+* **Distribution shift:** Uses the same 4-class Arena voting format, but 2025 models, languages, lengths, and multi-turn rates differ markedly from 2024 Kaggle data. See [source audit](../reports/data-source-audit-2026-11-17.md#2-training-mixture-vs-competition-data).
 * **Content parsing & multimodal exclusion:** Message `content` in `conversation_a/b` is a list of dicts (e.g., `[{"type": "text", "text": ..., "image": null, "mimeType": null}]`). Pure-text entries are concatenated in order; non-text media anywhere in the battle or backfilled history excludes the row.
 * **`evaluation_order > 1`:** `conversation_a/b` hold the current evaluation's conversation; prior turns live in `full_conversation` under `model_side_a` / `model_side_b`. Backfill preserves earlier turns (which may come from previously sampled models) and keeps the current vote. See the [dataset card](https://huggingface.co/datasets/lmarena-ai/arena-human-preference-140k#overview).
 * **Length checking:** Sequences up to 128 messages are tokenized with the pinned `Skywork/Skywork-Reward-V2-Qwen3-4B` tokenizer (`sr2-qwen3-chat-template-v1`); either branch exceeding `40960` tokens excludes the battle without truncation.
@@ -73,8 +73,8 @@ The 2026-11-17 [source audit](data-source-audit-2026-11-17.md) identified signif
 
 ## Integration reminders
 
-* **Validation isolation & IDs:** Keep the 11,495 IDs in [validation_ids.csv](../data/processed/lmsys33k/validation_ids.csv) frozen. Compute `group_id` (SHA-256 of canonical prompt JSON), exclude validation prompt matches, deduplicate battles, and write new rows to `split="train"` with `is_swapped=False`.
+* **Validation isolation & IDs:** Keep the 11,495 IDs in [validation_ids.csv](../../data/processed/lmsys33k/validation_ids.csv) frozen. Compute `group_id` (SHA-256 of canonical prompt JSON), exclude validation prompt matches, deduplicate battles, and write new rows to `split="train"` with `is_swapped=False`.
 * **ID segmentation & config updates:**
   * Assign `id` outside Kaggle IDs and LMSYS (`2**32 + row_index`) using `segment * 2**32 + source_row_index`.
-  * Update `validation.validation_fraction` in YAML to `11495 / total_rows` so [TrainingInputLoader](../src/llm_classification_finetuning/models/common/inputs.py) passes its `< 0.005` deviation check.
+  * Update `validation.validation_fraction` in YAML to `11495 / total_rows` so [TrainingInputLoader](../../src/llm_classification_finetuning/models/common/inputs.py) passes its `< 0.005` deviation check.
   * Regenerate any configured supplements after rebuilding the real merge. Do not run `uv run init` or `uv run preprocess` on merged datasets.

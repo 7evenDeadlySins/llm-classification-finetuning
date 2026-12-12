@@ -1,6 +1,6 @@
 # SR2 LoRA training
 
-[Documentation index](../README.md)
+[Documentation index](../../README.md)
 
 SR2 trains LoRA adapters and a three-class comparison head over `Skywork/Skywork-Reward-V2-Qwen3-4B` (`AutoModel`, omitting its scalar reward head) on one CUDA GPU without quantization. Each pair is serialized as separate A/B branches, pooled at the last real token, and trained on **original rows only**.
 
@@ -29,7 +29,7 @@ $$
 - **Parameters ($2Dh + 3h + 1$ trainable):** $L, M \in \mathbb{R}^{D \times h}$ (packed as one bias-free `Linear(D, 2h)`), $B_1 \in \mathbb{R}^h$ (`win_projection_bias`), $R \in \mathbb{R}^{h \times 1}$ (`win_readout`), raw $u$ (`[1, h]`), scalar `tie_bias`, and fixed FP32 buffer `t` (default $2\phi - 1 = \sqrt{5}$).
 - **Initialization (`scaled_uniform_clamped_gelu_tie_v6`):** $L, M \sim U(-\sqrt{3}\sigma, \sqrt{3}\sigma)$ with $\sigma = 1/\sqrt{2D}$; $R$ with $\sigma = 0.1/\sqrt{h}$; $B_1 = 0$, `tie_bias` $= 0$; $U_0 \sim U(0.5\mu, 1.5\mu)$ with $\mu = 0.2/(3h)$ and $u = s\operatorname{invsoftplus}(U_0/s)$ where $\operatorname{invsoftplus}(x) = x + \log(-\operatorname{expm1}(-x))$.
 - **Symmetry & precision:** $W_A, W_B$ share one dropout mask $m_P$ (disabled in eval). Swapping A/B exchanges $z_A, z_B$ and preserves $z_{\mathrm{tie}}$ (identical inputs yield $z_{\mathrm{tie}} = b_{\mathrm{tie}} + 2C_A u_{\mathrm{eff}}$). The head runs with `torch.autocast(..., enabled=False)`: in `bf16`, win projections cast inputs/weights to `bf16` and convert $z_A, z_B$ to FP32; the tie branch always runs in FP32, returning FP32 `[z_A, z_B, z_tie]`.
-- **Markers:** Architecture `swap_equivariant_abs_diff_v10`, combination `cross_projected_clamped_win_sum_diff`, adapter/head schema v2, frozen-head schema v1, warmup schema v5. See [v10 migration](migration.md#sr2-v10-fixed-tie-coefficient).
+- **Markers:** Architecture `swap_equivariant_abs_diff_v10`, combination `cross_projected_clamped_win_sum_diff`, adapter/head schema v2, frozen-head schema v1, warmup schema v5. See [v10 migration](../archive/migration.md#sr2-v10-fixed-tie-coefficient).
 
 ## Hardware and input limits
 

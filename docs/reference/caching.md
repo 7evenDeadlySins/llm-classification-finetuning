@@ -1,6 +1,6 @@
 # Caching and Python APIs
 
-[Documentation index](../README.md)
+[Documentation index](../../README.md)
 
 Training caches live under `CACHE_PATH` (default `./cache`); downloaded models use `MODEL_PATH`; production checkpoints live under `models/`.
 
@@ -32,7 +32,7 @@ The manifest points to checked tensor files. An atomic manifest replacement comm
 
 ## Hugging Face model downloads
 
-When `MODEL_PATH` is set, loaders pass it as `cache_dir` (e.g., `<MODEL_PATH>/models--Skywork--Skywork-Reward-V2-Qwen3-4B/`). With `HF_HUB_OFFLINE=1`, loaders set `local_files_only=True` and report missing files explicitly; populate caches beforehand with `HF_HUB_OFFLINE=0` (or `download.ipynb`). Weight loading logs start/end elapsed time while suppressing progress bars and `LOAD REPORT` noise. See [download defaults](getting-started.md#hugging-face-downloads).
+When `MODEL_PATH` is set, loaders pass it as `cache_dir` (e.g., `<MODEL_PATH>/models--Skywork--Skywork-Reward-V2-Qwen3-4B/`). With `HF_HUB_OFFLINE=1`, loaders set `local_files_only=True` and report missing files explicitly; populate caches beforehand with `HF_HUB_OFFLINE=0` (or `download.ipynb`). Weight loading logs start/end elapsed time while suppressing progress bars and `LOAD REPORT` noise. See [download defaults](../guides/getting-started.md#hugging-face-downloads).
 
 ## Shared storage and multipart files
 

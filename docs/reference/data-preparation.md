@@ -1,8 +1,8 @@
 # Prepare training data
 
-[Documentation index](../README.md)
+[Documentation index](../../README.md)
 
-After [setup](getting-started.md), choose an operation (all accept `--config PATH` and run on CPU without model weights):
+After [setup](../guides/getting-started.md), choose an operation (all accept `--config PATH` and run on CPU without model weights):
 
 | Command / input | Behavior |
 | --- | --- |
@@ -89,7 +89,7 @@ Pass only Kaggle rows as `existing_rows` (with `split`) and combine LMSYS + othe
 
 ### English token rarity ranking
 
-The [2026-12-12 ranking CSV](../data/processed/external_english_rarity_rank.csv) scores all 163,015 external training battles across languages from the full 220,492-row merge. Its reference is the English subset of Kaggle train. The 11,495 frozen validation rows contribute no counts.
+The [2026-12-12 ranking CSV](../../data/processed/external_english_rarity_rank.csv) scores all 163,015 external training battles across languages from the full 220,492-row merge. Its reference is the English subset of Kaggle train. The 11,495 frozen validation rows contribute no counts.
 
 1. **Screen only the 45,982 Kaggle training rows for English.** Check the prompt, A answers and B answers independently, joining turns within each field and skipping nulls. Remove URLs for detection and reject letters outside Latin, Greek and Common scripts. Strip fenced and inline code for language detection. Require detectable text and an English result in all three fields from Lingua 2.2.0 (all languages, minimum relative distance 0.12). Also split on line breaks and sentence endings. Reject a row if a segment with at least 40 characters and eight words confidently indicates another language (distance 0.60). Short or code-only fields can fail this screen.
 2. **Count reference tokens.** Use all **35,205** eligible Kaggle training rows together. Encode each original message separately with the pinned Skywork SR2 tokenizer (`fd958fef475f323f4e6b195930e3dd918485c668`), retaining code, links, case and punctuation. Omit chat templates and special tokens. Pool both branches in one frequency table, counting each prompt twice and each answer once per battle. The reference contains **28,067,473** token occurrences.
@@ -111,9 +111,9 @@ All joint epochs evaluate on the same 11,495 frozen Kaggle IDs. The checkpoint i
 
 ### Ranked external training selection
 
-The [full-merge validation preset](../configs/1.yaml) sets `data.external_rank_path: null`. Its frozen validation and validation head warmup use all 163,015 external training rows plus 45,982 Kaggle training rows.
+The [full-merge validation preset](../../configs/1.yaml) sets `data.external_rank_path: null`. Its frozen validation and validation head warmup use all 163,015 external training rows plus 45,982 Kaggle training rows.
 
-The [root preset](../config.yaml) sets `data.external_rank_path: data/processed/external_english_rarity_rank.csv`. The loader reads `rank`, `id`, `source` and `label`. For the active scope (validation/warmup or build), it uses the Kaggle training A+B token sum as the external token budget, sets external ties to `round_half_up(n * Kaggle_tie_share)`, selects ties and non-ties separately in ascending `rank`, and picks `n` whose token total is closest to the budget (smaller `n` on ties). Lengths reuse `token_stats.parquet` when matching, or count via the active tokenizer.
+The [root preset](../../config.yaml) sets `data.external_rank_path: data/processed/external_english_rarity_rank.csv`. The loader reads `rank`, `id`, `source` and `label`. For the active scope (validation/warmup or build), it uses the Kaggle training A+B token sum as the external token budget, sets external ties to `round_half_up(n * Kaggle_tie_share)`, selects ties and non-ties separately in ascending `rank`, and picks `n` whose token total is closest to the budget (smaller `n` on ties). Lengths reuse `token_stats.parquet` when matching, or count via the active tokenizer.
 
 | Scope | Kaggle rows | Kaggle tokens | External rows | External ties | External tokens | Total train rows |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -146,6 +146,6 @@ Presets pin `Skywork/Skywork-Reward-V2-Qwen3-4B` at revision `fd958fef475f323f4e
 - **2026-10-27 SR2 split:** Rebuilt 57,477 IDs (114,954 augmented rows, 51,734 groups; train 45,982 / 35,855,325 tokens, val 11,495 / 9,018,402 tokens; SHA-256 `2b064171...`).
 - **2026-11-06 tie correction:** Fixed 27 original IDs (54 rows) with identical responses to `label=2` (`f5273191...`).
 - **2026-11-12 A/B swap removal:** Dropped all `is_swapped=True` rows in place (`data/processed/train_validation.parquet`: 59,533 original rows, `0591f630...`; `lmsys33k`: 77,527 rows, `0488ff2b...`).
-- **2026-11-19 LMSYS33K ranked ties:** Supplemented `lmsys33k` in place with 1,013 real Arena ties to **78,540** rows (67,045 train, 11,495 val; multipart SHA-256 `43eb5997...`). See [LMSYS33K notes](../data/processed/lmsys33k/README.md).
+- **2026-11-19 LMSYS33K ranked ties:** Supplemented `lmsys33k` in place with 1,013 real Arena ties to **78,540** rows (67,045 train, 11,495 val; multipart SHA-256 `43eb5997...`). See [LMSYS33K notes](../../data/processed/lmsys33k/README.md).
 
-Older five-fold configs/datasets are rejected; see [migration](migration.md#five-folds-to-one-holdout). Next: [model workflows](models.md).
+Older five-fold configs/datasets are rejected; see [migration](../archive/migration.md#five-folds-to-one-holdout). Next: [model workflows](models.md).
