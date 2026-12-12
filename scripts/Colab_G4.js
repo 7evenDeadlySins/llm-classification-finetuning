@@ -1,740 +1,916 @@
 await(async () => {
-  const MAX_ATTEMPTS = 999;  // 最大重试次数
-  const AUTO_RUN_ALL = true; // 成功连上 G4 后自动点击“全部运行”
+  const CONFIG = Object.freeze({
+    MAX_ATTEMPTS: 999,       // 最大重试次数
+    AUTO_RUN_ALL: true,      // 成功连上 G4 后自动触发“全部运行”
+    TARGET_ACCELERATOR: 'GPU',
+    TARGET_GPU: 'G4',
+    POLL_MS: 150,
+    RETRY_DELAY_MS: 350,
+    CONNECT_SETTLE_MS: 5000, // 检测到回退后等待连接流程收敛的上限
+    ALLOCATE_WAIT_MS: 15_000,
+    RELEASE_RETRIES: 3,      // 后端 session 核验与残留清理最大轮次
+    RPC_TIMEOUT_MS: 10_000,
+    DIALOG_GRACE_MS: 250,    // 连接结束后的弹窗捕获宽限期
+  });
 
   window.__stopG4Retry = false;
   const runId = (window.__g4RetryRunId = (window.__g4RetryRunId || 0) + 1);
-  const shouldStop = () => window.__stopG4Retry || window.__g4RetryRunId !== runId;
+  const shouldStop = () => Boolean(window.__stopG4Retry) || window.__g4RetryRunId !== runId;
+  window.__stopG4 = () => { window.__stopG4Retry = true; };
 
   class FatalError extends Error { }
 
   const SKIP_TAGS = new Set(['STYLE', 'SCRIPT', 'NOSCRIPT', 'TEMPLATE']);
+  const CONNECTING_STATES = new Set(['allocating', 'authorizing', 'connecting', 'initializing', 'restarting']);
+
   const RE = {
-    g4: /(?:^|[^A-Za-z0-9])G4(?![A-Za-z0-9])/i,
-    connectingBtn: /(?:正在连接|正在分配|正在初始化|正在重新连接|正在排队|\b(?:Connecting|Allocating|Initializing|Reconnecting|Queuing|Busy)\b)/i,
-    connectingBar: /(?:正在连接|正在分配|正在初始化|正在重新连接|正在排队|\b(?:Connecting|Allocating|Initializing|Reconnecting|Queuing)\b)/i,
-    connectingTo: /正在连接到|Connecting to/i,
-    disconnectedLabel: /^(?:连接|重新连接|(?:Connect|Reconnect)\b)/i,
-    disconnectedTip: /点击即可连接|Click to connect/i,
-    connectedTip: /已连接到|Connected to/i,
-    connectedLabel: /已连接|磁盘|\b(?:Connected|Disk)\b/i,
-    disconnectDlg: /断开连接并删除运行时|重置此运行时|Disconnect and delete runtime|reset this runtime/i,
-    changeConfirm: /断开连接并删除运行时|重置此运行时|更改运行时类型|终止.*会话|删除.*运行时|Disconnect and delete runtime|reset this runtime|Change runtime type|terminate.*session/i,
-    blocker: /验证|captcha|robot|配额|quota|usage limit|上限|超过/i,
-    unavailable: /GPU|不可用|unavailable|CPU|无法连接|无法分配|连接失败|Cannot connect|Unable to connect|Could not connect/i,
-    nonG4Backend: /(?:^|[^A-Za-z0-9])(?:A100|L4|T4|H100|H200|B200|V100|TPU|CPU)(?![A-Za-z0-9])|Compute Engine/i,
-    runtimeLabel: /(?:G4|A100|L4|T4|H100|H200|B200|V100|TPU|CPU|Compute Engine|Python\s*3)/i,
+    blocker: /验证|captcha|robot|配额|quota|usage limit|上限|超过|cannot connect to .* backend/i,
+    tooManySessions: /too many.*sessions|活动会话过多|会话过多|会话数.*上限/i,
+    unavailable: /no backend|failed to assign|unavailable|cannot connect|unable to connect|could not connect|no accelerator|不可用|无法连接|无法分配|未能分配|连接失败|无加速器/i,
+    disconnectDlg: /断开连接并删除运行时|重置此运行时|终止当前会话|disconnect and delete runtime|reset this runtime|terminate current session/i,
   };
 
-  const DLG_ACTIONS = {
-    ok: {
-      sels: ['md-filled-button[dialogaction="ok"]', '[dialogaction="ok"]'],
-      btnSel: 'md-filled-button, md-text-button, md-outlined-button, button',
-      re: /^(?:是|确定|确认|删除|保存|Yes|OK|Continue|Delete|Save)$/i,
-    },
-    cancel: {
-      sels: ['[dialogaction="cancel"]', '[dialogaction="close"]'],
-      btnSel: 'md-text-button, md-outlined-button, md-filled-button, button',
-      re: /^(?:取消|不|关闭|知道了|Cancel|No|Close|Got it)$/i,
-    },
-  };
+  // ---------- 1. 基础工具 ----------
 
-  // ---------- 1. 基础 DOM 与异步原语 ----------
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-  const waitFor = async (fn, timeout = 15_000, step = 150) => {
-    const end = Number.isFinite(timeout) ? Date.now() + timeout : Infinity;
-    while (Date.now() < end && !shouldStop()) {
-      const val = fn();
-      if (val) return val;
-      await sleep(step);
-    }
-    return null;
-  };
-
-  const trySteps = async (steps, check, waitMs = 1200, stepMs = 80) => {
-    for (const step of steps) {
-      if (shouldStop() || check()) return Boolean(check());
-      await step();
-      if (await waitFor(check, waitMs, stepMs)) return true;
-    }
-    return Boolean(check());
-  };
-
-  const deepText = (root) => {
-    const out = [];
-    const walk = (node) => {
-      if (!node) return;
-      if (node.nodeType === 3) {
-        const s = node.textContent.trim();
-        if (s) out.push(s);
-        return;
-      }
-      if (node.nodeType === 1 && (SKIP_TAGS.has(node.tagName) || (node.tagName === 'SLOT' && node.assignedNodes?.().length))) return;
-      if (node.shadowRoot) walk(node.shadowRoot);
-      for (const child of node.childNodes) walk(child);
-    };
-    walk(root);
-    return out.join(' ').replace(/\s+/g, ' ').trim();
-  };
-
-  const deepQuery = (root, sel) => {
-    if (!root) return null;
-    let hit = root.querySelector(sel) || (root.shadowRoot && deepQuery(root.shadowRoot, sel));
-    if (hit) return hit;
-    for (const el of root.querySelectorAll('*')) {
-      if (el.shadowRoot && (hit = deepQuery(el.shadowRoot, sel))) return hit;
-    }
-    return null;
-  };
-
-  const deepQueryFirst = (root, sels) => {
-    for (const sel of sels) {
-      const hit = deepQuery(root, sel);
-      if (hit) return hit;
-    }
-    return null;
-  };
-
-  const deepQueryAll = (root, sel, out = []) => {
-    if (!root) return out;
-    out.push(...root.querySelectorAll(sel));
-    if (root.shadowRoot) deepQueryAll(root.shadowRoot, sel, out);
-    for (const el of root.querySelectorAll('*')) {
-      if (el.shadowRoot) deepQueryAll(el.shadowRoot, sel, out);
-    }
-    return out;
-  };
-
-  const hasBox = (el) => {
-    if (!el?.isConnected) return false;
-    const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0;
-  };
-
-  const isShown = (el) => {
-    const cs = getComputedStyle(el);
-    return cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity) > 0;
-  };
-
-  const isVisible = (el) => {
-    if (!hasBox(el)) return false;
-    for (let cur = el; cur?.nodeType === 1; cur = cur.parentElement || cur.getRootNode()?.host) {
-      if (!isShown(cur)) return false;
-    }
-    return true;
-  };
-
-  const isBtnReady = (btn) => (
-    hasBox(btn)
-    && !btn.disabled
-    && !btn.hasAttribute('disabled')
-    && btn.getAttribute('data-aria-disabled') !== 'true'
-    && isShown(btn)
-  );
-
-  const sendKey = (target, key, keyCode, types = ['keydown']) => {
-    for (const type of types) {
-      target.dispatchEvent(new KeyboardEvent(type, {
-        key, code: key, keyCode, which: keyCode, bubbles: true, cancelable: true,
-      }));
+  const withTimeout = async (promise, ms, label = 'operation') => {
+    let timer = null;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`${label} timeout (${ms}ms)`)), ms);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
   };
 
-  const clickAt = async (target, { emitClick = true, emitPointer = true, hoverDelay = 0 } = {}) => {
-    if (!target?.isConnected) return false;
-    target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-    const { left, top, width, height } = target.getBoundingClientRect();
-    const base = {
-      bubbles: true, cancelable: true, composed: true, view: window,
-      clientX: left + width / 2, clientY: top + height / 2, button: 0,
-    };
-    const emit = (mouseType, ptrType, buttons) => {
-      if (ptrType && emitPointer && typeof PointerEvent === 'function') {
-        target.dispatchEvent(new PointerEvent(ptrType, { ...base, buttons, pointerId: 1, pointerType: 'mouse' }));
-      }
-      target.dispatchEvent(new MouseEvent(mouseType, { ...base, buttons }));
-    };
-
-    emit('mouseover', 'pointerover', 0);
-    emit('mousemove', null, 0);
-    if (hoverDelay > 0) {
-      await sleep(hoverDelay);
-      if (!target.isConnected) return true;
+  const extractFileId = (val) => {
+    if (!val) return '';
+    if (typeof val === 'string') return val.trim();
+    if (typeof val === 'object') {
+      if (typeof val.getFileId === 'function') return extractFileId(val.getFileId());
+      return extractFileId(val.fileId || val.notebookId || val.id);
     }
-    emit('mousedown', 'pointerdown', 1);
-    await sleep(35);
-    if (!target.isConnected) return true;
-    emit('mouseup', 'pointerup', 0);
-    if (emitClick) emit('click', null, 0);
-    return true;
-  };
-
-  const press = async (el) => {
-    if (!el?.isConnected) return false;
-    let target = el;
-    while (target?.shadowRoot) {
-      const next = target.shadowRoot.querySelector('md-text-button, md-filled-button, md-outlined-button, md-icon-button, button, input');
-      if (!next) break;
-      target = next;
-    }
-    if (target.tagName === 'BUTTON' || target.tagName === 'INPUT') {
-      target.click();
-      return true;
-    }
-    return clickAt(target);
-  };
-
-  // ---------- 2. Colab UI 状态查询 ----------
-
-  const connectHost = () => document.querySelector('colab-connect-button');
-  const statusBarEl = () => document.querySelector('colab-status-bar');
-  const statusBarText = () => deepText(statusBarEl());
-  const runtimeOptionsEl = () => deepQuery(statusBarEl(), '#runtime-options');
-  const statusText = () => deepText(runtimeOptionsEl());
-  const fallbackSnackbar = () => document.querySelector('colab-snackbar.gpu-model-fallback[open]');
-
-  const connectInfo = () => {
-    const btn = deepQuery(connectHost(), '#connect');
-    return {
-      btn,
-      txt: deepText(deepQuery(btn, '.connect-button-content') || btn),
-      tip: btn?.getAttribute('tooltiptext') || '',
-    };
-  };
-
-  const openDialogs = (excludeChange = true, excludeOpening = false) => [
-    ...document.querySelectorAll(
-      `md-dialog[open]${excludeChange ? ':not(.change-runtime-type)' : ''}${excludeOpening ? ':not(.colab-dialog-opening)' : ''}`,
-    ),
-  ];
-
-  const topDialog = (excludeChange = true, excludeOpening = false) => openDialogs(excludeChange, excludeOpening).pop() || null;
-  const isDialogClosed = (dlg) => !dlg || !dlg.isConnected || !dlg.hasAttribute('open');
-  const isDisconnectDialog = (dlg) => Boolean(dlg && !dlg.classList.contains('change-runtime-type') && RE.disconnectDlg.test(deepText(dlg)));
-  const findChangeConfirmDialog = () => (
-    document.querySelector('md-dialog.dismiss-runtime-warning[open]')
-    || openDialogs().find((d) => RE.changeConfirm.test(deepText(d)))
-    || null
-  );
-
-  const isConnecting = () => {
-    const { txt, tip } = connectInfo();
-    return RE.connectingBtn.test(txt) || RE.connectingBtn.test(tip) || RE.connectingBar.test(statusBarText());
-  };
-
-  const getConnectingFallback = () => {
-    const bar = statusBarText();
-    if (!RE.connectingTo.test(bar) || RE.g4.test(bar)) return '';
-    if (RE.nonG4Backend.test(bar) || /Python\s*3/i.test(bar)) return bar;
     return '';
   };
 
-  const isDisconnected = () => {
-    if (isConnecting() || (runtimeOptionsEl() && statusText())) return false;
-    const { txt, tip } = connectInfo();
-    return RE.disconnectedLabel.test(txt) || RE.disconnectedTip.test(tip);
-  };
+  const normalizeTitle = (s) => (s || '').trim().replace(/\.ipynb$/i, '').trim();
 
-  const isConnected = () => {
-    if (isDisconnected() || isConnecting()) return false;
-    const st = statusText();
-    if (runtimeOptionsEl() && st && !RE.connectingBar.test(st)) return true;
-    const { txt, tip } = connectInfo();
-    return RE.connectedTip.test(tip) || RE.connectedLabel.test(txt);
-  };
+  // ---------- 2. UI 弹窗 / 提示 / 阻断检测层 ----------
 
-  const isActiveConnect = () => isConnecting() || isConnected() || openDialogs().some((d) => !isDisconnectDialog(d));
-
-  const getBlocker = () => {
-    const frames = document.querySelectorAll('iframe[src*="recaptcha"], iframe[title*="challenge" i], iframe[name^="c-"], iframe[title*="reCAPTCHA"]');
-    if ([...frames].some(isVisible)) return '检测到可见的 reCAPTCHA 人机验证';
-    for (const dlg of openDialogs()) {
-      if (isDisconnectDialog(dlg)) continue;
-      const txt = deepText(dlg);
-      if (RE.blocker.test(txt)) return `检测到阻断弹窗: ${txt.slice(0, 80)}`;
-    }
-    return null;
-  };
-
-  // ---------- 3. 弹窗与菜单控件操作 ----------
-
-  const waitDialogsSettled = async (timeout = 1200) => {
-    await waitFor(() => !document.querySelector('md-dialog.colab-dialog-opening, md-dialog.colab-dialog-closing'), timeout, 60);
-    await sleep(80);
-  };
-
-  const waitDialogReady = async (selector, timeout = 5000) => {
-    const dlg = await waitFor(() => {
-      const d = document.querySelector(selector);
-      return d && !d.classList.contains('colab-dialog-opening') ? d : null;
-    }, timeout, 80);
-    if (dlg) await sleep(120);
-    return dlg;
-  };
-
-  const findDialogBtn = (dlg, action = 'ok') => {
-    if (!dlg) return null;
-    const { sels, btnSel, re } = DLG_ACTIONS[action];
-    return deepQueryFirst(dlg, sels) || deepQueryAll(dlg, btnSel).find((x) => re.test(deepText(x))) || null;
-  };
-
-  const confirmDialog = async (dlg, action = 'ok', { waitMs = 1200, stopWhen = null } = {}) => {
-    const done = () => isDialogClosed(dlg) || Boolean(stopWhen?.());
-    if (done()) return true;
-    await waitFor(() => done() || !dlg.classList.contains('colab-dialog-opening'), 2500, 80);
-    if (done()) return true;
-    await sleep(100);
-
-    const btn = await waitFor(() => {
-      if (done()) return { done: true };
-      const b = findDialogBtn(dlg, action);
-      return isBtnReady(b) ? b : null;
-    }, 3000, 80);
-
-    if (btn?.done || done()) return true;
-    if (!btn) {
-      if (action !== 'cancel') return false;
-      return trySteps([() => dlg.close?.('cancel'), () => sendKey(document, 'Escape', 27)], done, 1500);
+  class ColabUiBridge {
+    deepText(root) {
+      if (!root) return '';
+      const out = [];
+      const walk = (node) => {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          const text = node.textContent.trim();
+          if (text) out.push(text);
+          return;
+        }
+        if (
+          node.nodeType === 1
+          && (SKIP_TAGS.has(node.tagName) || (node.tagName === 'SLOT' && node.assignedNodes?.().length))
+        ) {
+          return;
+        }
+        if (node.shadowRoot) walk(node.shadowRoot);
+        for (const child of node.childNodes) walk(child);
+      };
+      walk(root);
+      return out.join(' ').replace(/\s+/g, ' ').trim();
     }
 
-    return trySteps([
-      () => press(btn),
-      async () => {
-        await press(btn);
-        await sleep(80);
-        if (!done()) await clickAt(btn);
-      },
-      () => dlg.close?.(action === 'ok' ? (btn.getAttribute('value') || 'ok') : 'cancel'),
-      ...(action === 'cancel' ? [() => sendKey(document, 'Escape', 27)] : []),
-    ], done, waitMs);
-  };
-
-  const findVisibleMenuItem = (cmd) => {
-    const sel = `[role="menuitem"][command="${cmd}"]`;
-    return [...document.querySelectorAll(sel)].find(isVisible) || deepQueryAll(document, sel).find(isVisible) || null;
-  };
-
-  const isMenuExpanded = (menuBtn, cmd = null) => Boolean(
-    menuBtn && ((menuBtn.getAttribute('aria-expanded') === 'true' && isVisible(document.querySelector('#runtime-menu'))) || (cmd && findVisibleMenuItem(cmd))),
-  );
-
-  const closeRuntimeMenu = async (menuBtn) => {
-    if (!menuBtn) return;
-    const isClosed = () => menuBtn.getAttribute('aria-expanded') !== 'true' && !isVisible(document.querySelector('#runtime-menu'));
-    if (isClosed() && document.activeElement !== menuBtn) return;
-    if (!isClosed()) {
-      await trySteps([
-        () => sendKey(document, 'Escape', 27),
-        () => clickAt(menuBtn, { emitClick: false, emitPointer: false }),
-      ], isClosed, 800);
-    }
-    menuBtn.blur?.();
-    await sleep(60);
-  };
-
-  const clickMenuItem = async (cmd, menuBtn = null) => {
-    const item = await waitFor(() => findVisibleMenuItem(cmd), 3000, 80);
-    if (!item) return null;
-    await sleep(120);
-    if (!item.isConnected || !isVisible(item)) return null;
-    if (item.getAttribute('aria-disabled') === 'true' || item.classList.contains('goog-menuitem-disabled')) {
-      await closeRuntimeMenu(menuBtn);
-      return false;
-    }
-
-    const dialogsBefore = document.querySelectorAll('md-dialog[open]').length;
-    const isClosed = () => !(
-      (!menuBtn || menuBtn.getAttribute('aria-expanded') === 'true')
-      && isVisible(item)
-      && document.querySelectorAll('md-dialog[open]').length === dialogsBefore
-    );
-
-    await trySteps([
-      () => clickAt(deepQuery(item, '.goog-menuitem-content') || item, { emitClick: false, emitPointer: false, hoverDelay: 60 }),
-      () => item.click(),
-      () => sendKey(item.closest('[role="menu"]') || item, 'Enter', 13, ['keydown', 'keyup']),
-    ], isClosed, 450);
-    return true;
-  };
-
-  const runMenuCommand = async (cmd) => {
-    const menuBtn = document.querySelector('#runtime-menu-button');
-    if (!menuBtn) throw new FatalError('未找到 #runtime-menu-button');
-
-    await waitDialogsSettled();
-    if (shouldStop()) return false;
-
-    const isOpen = () => isMenuExpanded(menuBtn, cmd);
-    if (!isOpen()) {
-      if (document.activeElement === menuBtn) await closeRuntimeMenu(menuBtn);
-      await trySteps([
-        () => clickAt(menuBtn, { emitClick: false, emitPointer: false }),
-        async () => { await closeRuntimeMenu(menuBtn); menuBtn.click(); },
-        async () => { await closeRuntimeMenu(menuBtn); menuBtn.focus?.(); sendKey(menuBtn, 'ArrowDown', 40); },
-      ], isOpen, 1200);
-    }
-
-    if (shouldStop()) return false;
-    if (!isOpen()) {
-      await closeRuntimeMenu(menuBtn);
-      throw new Error(`Runtime 菜单未能展开: ${cmd}`);
-    }
-
-    const clicked = await clickMenuItem(cmd, menuBtn);
-    if (clicked === null) {
-      await closeRuntimeMenu(menuBtn);
-      throw new Error(`菜单内未找到可见菜单项: ${cmd}`);
-    }
-    return clicked;
-  };
-
-  const dismissFallback = async () => {
-    const toast = fallbackSnackbar();
-    if (!toast) return;
-    const closeBtn = deepQueryFirst(toast, [
-      'md-icon-button.close',
-      'md-icon-button[aria-label*="close" i], md-icon-button[aria-label*="关闭"]',
-      'md-icon-button, button',
-    ]);
-    await trySteps([
-      ...(closeBtn ? [() => press(closeBtn)] : []),
-      () => (typeof toast.close === 'function' ? toast.close() : toast.removeAttribute('open')),
-      () => toast.removeAttribute('open'),
-    ], () => !fallbackSnackbar(), 800);
-  };
-
-  // ---------- 4. 运行时业务动作 ----------
-
-  const clearDisconnectDialogs = async () => {
-    for (let i = 0; i < 5 && !shouldStop(); i++) {
-      const dlg = openDialogs().filter(isDisconnectDialog).pop();
-      if (!dlg) break;
-      await confirmDialog(dlg, 'cancel');
-    }
-  };
-
-  const triggerConnect = async () => {
-    if (isActiveConnect()) return true;
-    await dismissFallback();
-    const { btn } = connectInfo();
-    const content = btn && deepQuery(btn, '.connect-button-content');
-    if (await trySteps([
-      ...(btn ? [() => press(btn)] : []),
-      ...(content ? [() => clickAt(content)] : []),
-    ], isActiveConnect, 2000)) return true;
-
-    const dd = deepQuery(connectHost(), '#connect-dropdown');
-    if (!dd) return false;
-    console.log('[G4] 直接点击未触发，改用连接下拉菜单 connect-managed-gce-vm...');
-    await trySteps([() => press(dd), () => clickAt(dd)], () => findVisibleMenuItem('connect-managed-gce-vm'), 1200);
-    return Boolean(await clickMenuItem('connect-managed-gce-vm', dd) && await waitFor(isActiveConnect, 3000, 80));
-  };
-
-  const releaseRuntime = async () => {
-    if (isDisconnected()) {
-      await clearDisconnectDialogs();
-      return true;
-    }
-    const existing = openDialogs().filter(isDisconnectDialog).pop();
-    if (existing) {
-      await confirmDialog(existing, 'ok', { waitMs: 500 });
-    } else {
-      if (!(await runMenuCommand('powerwash-current-vm'))) {
-        await clearDisconnectDialogs();
-        return Boolean(await waitFor(isDisconnected, 3000, 80));
+    isVisible(el) {
+      if (!el?.isConnected) return false;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      for (let cur = el; cur?.nodeType === 1; cur = cur.parentElement || cur.getRootNode()?.host) {
+        const cs = getComputedStyle(cur);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0) return false;
       }
-      const res = await waitFor(() => (isDisconnected() ? { done: true } : topDialog() && { dlg: topDialog() }), 5000, 80);
-      if (res?.dlg) await confirmDialog(res.dlg, 'ok', { waitMs: 500 });
-    }
-    const ok = await waitFor(isDisconnected, 15_000, 150);
-    await clearDisconnectDialogs();
-    await dismissFallback();
-    return Boolean(ok || isDisconnected());
-  };
-
-  const switchToG4 = async ({ forceDialog = false } = {}) => {
-    if (isConnecting()) return true;
-    const wasConnected = isConnected();
-    await dismissFallback();
-
-    if (!forceDialog && !wasConnected && RE.g4.test(connectInfo().txt) && !document.querySelector('md-dialog.change-runtime-type[open]')) {
       return true;
     }
 
-    let dlg = document.querySelector('md-dialog.change-runtime-type[open]');
-    for (let attempt = 0; attempt < 2 && !dlg && !shouldStop(); attempt++) {
-      if (isConnecting()) return true;
-      if ((await runMenuCommand('change-runtime-type')) === false) {
-        await sleep(400);
-        return isConnecting();
+    fallbackSnackbar() {
+      return document.querySelector('colab-snackbar.gpu-model-fallback[open]');
+    }
+
+    dismissFallbackSnackbar() {
+      const toast = this.fallbackSnackbar();
+      if (!toast) return;
+      try {
+        toast.open = false;
+        toast.close?.();
+        toast.removeAttribute('open');
+      } catch { }
+    }
+
+    openDialogs() {
+      return [...document.querySelectorAll('md-dialog[open]')].filter(
+        (dlg) => dlg.isConnected && !dlg.classList.contains('colab-dialog-closing'),
+      );
+    }
+
+    classifyDialog(dlg) {
+      if (!dlg) return 'other';
+      if (dlg.classList.contains('blocked-dialog')) return 'blocker';
+      if (dlg.id === 'error-dialog') return 'error';
+      if (dlg.id === 'sessions-dialog') return 'sessions';
+      if (dlg.classList.contains('change-runtime-type')) return 'change_runtime';
+      const text = this.deepText(dlg);
+      if (RE.tooManySessions.test(text)) return 'too_many_sessions';
+      if (RE.disconnectDlg.test(text)) return 'disconnect';
+      if (RE.blocker.test(text)) return 'blocker';
+      if (RE.unavailable.test(text)) return 'unavailable';
+      return 'other';
+    }
+
+    detectBlocker() {
+      const challengeFrames = document.querySelectorAll(
+        'iframe[src*="recaptcha/api2/bframe"], iframe[src*="recaptcha/enterprise/bframe"], iframe[title*="challenge" i], iframe[name^="c-"]',
+      );
+      if ([...challengeFrames].some((frame) => this.isVisible(frame))) {
+        return '检测到可见的 reCAPTCHA 人机验证';
       }
-      if (shouldStop()) return false;
-      dlg = await waitDialogReady('md-dialog.change-runtime-type[open]', 3000);
-      if (!dlg && isConnecting()) return true;
-    }
-    if (shouldStop()) return false;
-    if (!dlg) throw new Error('未能打开“更改运行时类型”弹窗');
-
-    const radio = await waitFor(() => deepQuery(dlg, 'mwc-radio[name="accelerator"][value="GPU,G4"], md-radio[name="accelerator"][value="GPU,G4"]'), 3000, 80);
-    if (!radio || radio.disabled || radio.hasAttribute('disabled')) {
-      await confirmDialog(dlg, 'cancel');
-      throw new FatalError(radio ? 'G4 GPU 选项当前被禁用' : '弹窗内未找到 G4 GPU 选项');
-    }
-
-    const checked = () => (typeof radio.checked === 'boolean' ? radio.checked : radio.getAttribute('aria-checked') === 'true');
-    if (!checked()) {
-      await press(radio);
-      await waitFor(checked, 1500, 50);
-    }
-
-    if (!isBtnReady(findDialogBtn(dlg, 'ok'))) {
-      await confirmDialog(dlg, 'cancel');
-      await waitDialogsSettled();
-      if (!wasConnected) return true;
-      console.warn('[G4] 保存按钮不可用，兜底释放当前非 G4 运行时...');
-      await releaseRuntime();
-      return false;
-    }
-
-    await confirmDialog(dlg, 'ok', {
-      waitMs: 1200,
-      stopWhen: () => Boolean(findChangeConfirmDialog()),
-    });
-
-    if (!wasConnected) {
-      await waitFor(() => RE.g4.test(connectInfo().txt) || isConnecting() || isConnected(), 3000, 80);
-      await dismissFallback();
-      return true;
-    }
-
-    const switched = () => isConnecting() || isDisconnected() || RE.g4.test(statusText()) || Boolean(getBlocker());
-    const transition = await waitFor(() => {
-      const warnDlg = findChangeConfirmDialog();
-      if (warnDlg) return { dlg: warnDlg };
-      if (switched()) return { done: true };
-      const d = topDialog();
-      return d ? { dlg: d } : null;
-    }, 10_000, 80);
-
-    if (transition?.dlg && !getBlocker() && (transition.dlg.classList.contains('dismiss-runtime-warning') || RE.changeConfirm.test(deepText(transition.dlg)))) {
-      await confirmDialog(transition.dlg, 'ok', { waitMs: 500 });
-      // 实测 dismiss-runtime-warning 首击可能已在后台触发重连但弹窗仍停留 [open]，需要补点关闭
-      for (let k = 0; k < 2 && !shouldStop(); k++) {
-        const stillOpen = findChangeConfirmDialog();
-        if (!stillOpen) break;
-        await confirmDialog(stillOpen, 'ok', { waitMs: 500 });
-      }
-      await waitFor(() => isDialogClosed(dlg), 2000, 60);
-      await waitFor(switched, 10_000, 80);
-    }
-
-    await dismissFallback();
-
-    if (isConnected() && !isConnecting() && !RE.g4.test(statusText()) && !getBlocker()) {
-      console.warn('[G4] 保存 G4 后旧非 G4 运行时未自动切换，兜底释放...');
-      await releaseRuntime();
-      return false;
-    }
-
-    if (isDisconnected() && !isConnecting() && !topDialog(true, true) && !getBlocker()) {
-      await waitFor(() => isConnecting() || isConnected() || Boolean(topDialog(true, true)) || Boolean(getBlocker()), 2000, 80);
-    }
-    return true;
-  };
-
-  const playSuccessSound = () => {
-    try {
-      const Ctx = window.AudioContext || window.webkitAudioContext;
-      if (!Ctx) return;
-      const ctx = new Ctx();
-      ctx.resume?.().catch(() => { });
-      [523.25, 659.25, 783.99].forEach((freq, idx) => {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        const t = ctx.currentTime + idx * 0.12;
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(freq, t);
-        gain.gain.setValueAtTime(0.2, t);
-        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(t);
-        osc.stop(t + 0.25);
-      });
-      setTimeout(() => ctx.close?.(), 800);
-    } catch { }
-  };
-
-  const completeIfG4 = async (st) => {
-    if (!RE.g4.test(st) || fallbackSnackbar()) return false;
-    console.log('[G4] 成功连接 G4:', st);
-    playSuccessSound();
-    if (AUTO_RUN_ALL) {
-      const runBtn = document.querySelector('#toolbar-run-button');
-      if (!runBtn || !(await press(runBtn))) {
-        console.warn('[G4] 未能触发全部运行按钮 (#toolbar-run-button)');
-      }
-    }
-    return true;
-  };
-
-  // ---------- 5. 主流程控制 ----------
-
-  const startAttempt = async (attempt) => {
-    if (isDisconnected()) await clearDisconnectDialogs();
-
-    if (isConnecting()) {
-      console.log(`[G4] 第 ${attempt}/${MAX_ATTEMPTS} 轮：检测到正在连接/分配，继续等待...`);
-      return 'wait';
-    }
-
-    if (isConnected()) {
-      const st = statusText() || await waitFor(() => statusText() || null, 2000, 80) || '';
-      if (await completeIfG4(st)) return 'done';
-      console.log(`[G4] 第 ${attempt}/${MAX_ATTEMPTS} 轮：当前为非 G4 (${st || '未知'})，直接选择 G4 保存以重连...`);
-      if (!(await switchToG4({ forceDialog: true }))) return 'retry';
-      if (isDisconnected() && !isConnecting() && !topDialog(true, true) && !getBlocker() && !(await triggerConnect())) {
-        console.warn('[G4] 保存后未自动重连且触发连接失败，立即重试...');
-        return 'retry';
-      }
-      return 'wait';
-    }
-
-    if (!(await switchToG4({ forceDialog: false }))) return 'retry';
-    console.log(`[G4] 第 ${attempt}/${MAX_ATTEMPTS} 次尝试连接 G4...`);
-    if (!isActiveConnect() && !(await triggerConnect())) {
-      console.warn('[G4] 触发连接失败，立即重试...');
-      return 'retry';
-    }
-    return 'wait';
-  };
-
-  const waitOutcome = () => {
-    let disconnectedAt = 0;
-    return waitFor(() => {
-      const blocker = getBlocker();
-      if (blocker) return { stop: blocker };
-
-      const dlg = topDialog(true, true);
-      if (dlg && !isDisconnectDialog(dlg)) {
-        disconnectedAt = 0;
-        if (RE.unavailable.test(deepText(dlg))) return { dlg };
-      }
-
-      const connFb = getConnectingFallback();
-      if (connFb) return { fallback: connFb, connecting: true };
-
-      const fb = fallbackSnackbar();
-      if (fb) return { fallback: statusText() || deepText(fb), connecting: isConnecting() };
-
-      if (isConnected()) return { connected: true };
-
-      if (isDisconnected() && !isConnecting()) {
-        if (!disconnectedAt) disconnectedAt = Date.now();
-        if (Date.now() - disconnectedAt >= 3000) return { disconnected: true };
-      } else {
-        disconnectedAt = 0;
-      }
-      return null;
-    }, Infinity, 150);
-  };
-
-  const handleOutcome = async (outcome) => {
-    if (outcome.stop) {
-      console.warn('[G4]', outcome.stop);
-      return true;
-    }
-    if (outcome.dlg) {
-      await confirmDialog(outcome.dlg, 'cancel');
-      console.log('[G4] G4 不可用（弹窗提示），立即重试');
-      return false;
-    }
-    if (outcome.disconnected) {
-      console.warn('[G4] 连接已中断并回到未连接状态，立即重试...');
-      return false;
-    }
-    if (outcome.fallback) {
-      console.log(`[G4] 检测到回退 (${outcome.fallback})，准备立即切换 G4 并重连...`);
-      await dismissFallback();
-      if (outcome.connecting || isConnecting()) {
-        // 实测：正在连接降格 GPU 时 powerwash-current-vm 禁用、更改运行时仍为 G4 且保存无效；
-        // 等待约 1~3 秒握手进入已连接状态后，由下一轮立即改回 G4 并触发自动重连。
-        await waitFor(() => !isConnecting() || isConnected() || isDisconnected() || Boolean(getBlocker()), 15_000, 80);
-        await dismissFallback();
-        if (!getBlocker() && isConnecting()) {
-          console.warn('[G4] 降格握手超时，尝试兜底释放...');
-          await releaseRuntime();
+      for (const dlg of this.openDialogs()) {
+        if (this.classifyDialog(dlg) === 'blocker') {
+          return `检测到阻断弹窗: ${this.deepText(dlg).slice(0, 100)}`;
         }
       }
+      return null;
+    }
+
+    async closeDialog(dlg, returnValue = 'cancel') {
+      if (!dlg?.isConnected || !dlg.hasAttribute('open')) return true;
+      try {
+        if (dlg.updateComplete) {
+          await withTimeout(dlg.updateComplete, 600, 'dialog.updateComplete').catch(() => { });
+        }
+      } catch { }
+      if (!dlg.isConnected || !dlg.hasAttribute('open')) return true;
+
+      try {
+        dlg.close?.(returnValue);
+      } catch { }
+
+      const end = Date.now() + 1000;
+      while (Date.now() < end && !shouldStop()) {
+        if (!dlg.isConnected || !dlg.hasAttribute('open') || dlg.open === false) return true;
+        await sleep(50);
+      }
+
+      const fallbackBtn = dlg.querySelector(
+        `[dialogaction="${returnValue}"], [value="${returnValue}"], md-filled-button, md-text-button, button`,
+      );
+      fallbackBtn?.click?.();
+      await sleep(120);
+      if (dlg.isConnected && dlg.hasAttribute('open')) {
+        dlg.removeAttribute('open');
+      }
+      return !dlg.isConnected || !dlg.hasAttribute('open');
+    }
+
+    async clearTransientDialogs() {
+      if (shouldStop() || this.detectBlocker()) return;
+      for (const dlg of this.openDialogs()) {
+        const kind = this.classifyDialog(dlg);
+        if (kind === 'error') {
+          await this.closeDialog(dlg, 'ok');
+        } else if (kind === 'disconnect' || kind === 'change_runtime' || kind === 'sessions' || kind === 'unavailable') {
+          await this.closeDialog(dlg, 'cancel');
+        }
+      }
+    }
+
+    playSuccessSound() {
+      try {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return;
+        const ctx = new Ctx();
+        ctx.resume?.().catch(() => { });
+        [523.25, 659.25, 783.99].forEach((freq, idx) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          const t = ctx.currentTime + idx * 0.12;
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(freq, t);
+          gain.gain.setValueAtTime(0.2, t);
+          gain.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(t);
+          osc.stop(t + 0.25);
+        });
+        setTimeout(() => ctx.close?.(), 800);
+      } catch { }
+    }
+  }
+
+  // ---------- 3. Colab 内部运行时适配层 ----------
+
+  class ColabRuntimeAdapter {
+    constructor() {
+      const globalColab = window.colab?.global;
+      const notebook = globalColab?.notebook
+        || document.querySelector('colab-connect-button')?.notebook
+        || document.querySelector('colab-status-bar')?.notebook
+        || null;
+      const notebookModel = globalColab?.notebookModel || notebook?.getNotebookModel?.() || null;
+      const kernel = notebook?.getKernel?.() || notebook?.kernel || null;
+
+      if (!notebook || !notebookModel || !kernel) {
+        throw new FatalError('未找到 Colab 运行时对象 (colab.global.notebook / kernel)，请确认笔记本已完全加载');
+      }
+
+      this.notebook = notebook;
+      this.notebookModel = notebookModel;
+      this.kernel = kernel;
+      this.activeConnect = null;
+    }
+
+    getFileId() {
+      return (
+        extractFileId(this.notebookModel.getFileId?.())
+        || extractFileId(this.kernel.getNotebookId?.())
+        || extractFileId(this.kernel.notebookId)
+        || location.pathname.match(/\/drive\/([A-Za-z0-9_-]+)/)?.[1]
+        || ''
+      );
+    }
+
+    getNotebookId() {
+      return this.kernel.getNotebookId?.() || null;
+    }
+
+    getTitle() {
+      return (
+        this.notebookModel.getTitle?.()
+        || document.querySelector('#doc-name')?.value
+        || document.title.replace(/\s*-\s*Colab\s*$/i, '')
+      ).trim();
+    }
+
+    getState() {
+      return String(this.kernel.getState?.() || 'connect');
+    }
+
+    isDisconnected() {
+      return this.getState() === 'connect';
+    }
+
+    isConnecting() {
+      return CONNECTING_STATES.has(this.getState());
+    }
+
+    isConnected() {
+      return Boolean(this.kernel.isConnected?.());
+    }
+
+    isRunning() {
+      return Boolean(this.kernel.isRunning?.());
+    }
+
+    getManagedEndpoint() {
+      return this.kernel.getEndpoint?.()?.getManagedEndpoint?.() || null;
+    }
+
+    getAssignedBackend() {
+      const ep = this.getManagedEndpoint();
+      const source = ep || (!this.isDisconnected() ? this.kernel.runtime : null);
+      if (!source) return null;
+      const accelerator = String(source.getAccelerator?.() || '').toUpperCase();
+      const model = String(source.getAcceleratorModel?.() || '').toUpperCase();
+      const shape = String(source.getMachineShape?.() || '');
+      return {
+        managedId: ep?.managedId || '',
+        accelerator,
+        model,
+        shape,
+        kind: this.kernel.runtime?.kind || (ep ? 'gce' : ''),
+        label: [accelerator || 'CPU', model].filter(Boolean).join(' / '),
+      };
+    }
+
+    isG4Backend(info) {
+      return Boolean(
+        info
+        && info.accelerator === CONFIG.TARGET_ACCELERATOR
+        && info.model === CONFIG.TARGET_GPU,
+      );
+    }
+
+    verifyG4Eligibility() {
+      const ccu = this.notebook.appModel?.paidResourceMonitor?.lastFetched?.();
+      const eligible = ccu?.eligibleGpus;
+      if (Array.isArray(eligible) && eligible.length > 0 && !eligible.map((g) => String(g).toUpperCase()).includes(CONFIG.TARGET_GPU)) {
+        throw new FatalError(`当前账号可用 GPU 列表 (${eligible.join(', ')}) 不包含 ${CONFIG.TARGET_GPU}`);
+      }
+    }
+
+    ensureG4Selected() {
+      if (this.isRunning()) {
+        throw new Error('不能在内核运行中直接修改 notebookModel 运行时配置');
+      }
+      const curAcc = String(this.notebookModel.getAccelerator?.() || '').toUpperCase();
+      const curModel = String(this.notebookModel.getAcceleratorModel?.() || '').toUpperCase();
+      if (curAcc !== CONFIG.TARGET_ACCELERATOR || curModel !== CONFIG.TARGET_GPU) {
+        this.notebookModel.setRuntime({
+          accelerator: CONFIG.TARGET_ACCELERATOR,
+          acceleratorModel: CONFIG.TARGET_GPU,
+        });
+      }
+    }
+
+    subscribeState(listener) {
+      const keys = [];
+      if (typeof this.kernel.listen === 'function' && typeof this.kernel.unlistenByKey === 'function') {
+        for (const evt of ['state_changed', 'disconnected', 'unassigned']) {
+          try {
+            keys.push(this.kernel.listen(evt, listener));
+          } catch { }
+        }
+      }
+      return () => {
+        for (const key of keys) {
+          try {
+            this.kernel.unlistenByKey(key);
+          } catch { }
+        }
+      };
+    }
+
+    startManagedConnect() {
+      if (this.activeConnect && !this.activeConnect.settled) {
+        return this.activeConnect;
+      }
+      const entry = { settled: false, error: null, promise: null };
+      entry.promise = Promise.resolve()
+        .then(() => this.notebook.requestManagedGceVmConnect())
+        .catch((err) => {
+          entry.error = err;
+        })
+        .finally(() => {
+          entry.settled = true;
+        });
+      this.activeConnect = entry;
+      return entry;
+    }
+
+    async waitActiveConnectSettled(timeoutMs = 5000) {
+      const entry = this.activeConnect;
+      if (!entry || entry.settled) return true;
+      const end = Date.now() + timeoutMs;
+      while (Date.now() < end && !entry.settled && !shouldStop()) {
+        await Promise.race([entry.promise, sleep(80)]);
+      }
+      return entry.settled;
+    }
+
+    async runAll() {
+      const end = Date.now() + 3000;
+      while (Date.now() < end && !shouldStop() && this.isConnected() && this.getState() !== 'kernel idle') {
+        await sleep(80);
+      }
+      if (shouldStop() || !this.isConnected()) return false;
+      if (typeof this.notebook.runAll === 'function') {
+        this.notebook.runAll();
+        return true;
+      }
+      const btn = document.querySelector('#toolbar-run-button');
+      if (btn) {
+        btn.click();
+        return true;
+      }
       return false;
     }
+  }
 
-    const st = (await waitFor(() => {
-      if (fallbackSnackbar()) return '__FALLBACK__';
-      const s = statusText();
-      return RE.runtimeLabel.test(s) ? s : null;
-    }, 5000, 80)) || statusText();
+  // ---------- 4. Session 释放与后端核验层 ----------
 
-    if (shouldStop()) {
-      console.log('[G4] 已手动停止');
-      return true;
-    }
-    if (st !== '__FALLBACK__' && await completeIfG4(st)) return true;
-
-    const label = (st && st !== '__FALLBACK__' ? st : '') || deepText(fallbackSnackbar()) || '未知';
-    console.log(`[G4] 回退为非 G4 (${label})，立即切换 G4 并保存...`);
-    return false;
-  };
-
-  const recover = async () => {
-    const openChangeDlg = document.querySelector('md-dialog.change-runtime-type[open]');
-    if (openChangeDlg) await confirmDialog(openChangeDlg, 'cancel');
-    await clearDisconnectDialogs();
-    await closeRuntimeMenu(document.querySelector('#runtime-menu-button'));
-    await waitDialogsSettled();
-  };
-
-  let finished = false;
-  for (let i = 1; i <= MAX_ATTEMPTS && !shouldStop(); i++) {
-    const blocker = getBlocker();
-    if (blocker) {
-      console.warn('[G4]', blocker);
-      finished = true;
-      break;
+  class SessionReleaser {
+    constructor(adapter, ui) {
+      this.adapter = adapter;
+      this.ui = ui;
+      // 仅记录本标签页实际挂载过的 managedId，用于精准清理“Unknown notebook”残留 VM，绝不误伤其他笔记本
+      this.ownedManagedIds = new Set();
     }
 
-    try {
-      const state = await startAttempt(i);
-      if (state === 'done') {
-        finished = true;
-        break;
-      }
-      if (state === 'retry') continue;
+    trackCurrentEndpoint() {
+      const managedId = this.adapter.getManagedEndpoint()?.managedId;
+      if (managedId) this.ownedManagedIds.add(managedId);
+      return managedId || '';
+    }
 
-      const outcome = await waitOutcome();
-      if (shouldStop()) {
-        console.log('[G4] 已手动停止');
-        finished = true;
-        break;
+    getSessionManagedId(session) {
+      return session?.tunnelEndpoint?.getManagedEndpoint?.()?.managedId || session?.tunnelEndpoint?.managedId || '';
+    }
+
+    isOwnedSession(session, allSessions) {
+      if (!session) return false;
+
+      const sManagedId = this.getSessionManagedId(session);
+      if (sManagedId && this.ownedManagedIds.has(sManagedId)) return true;
+
+      const curKernelId = this.adapter.kernel.getKernelId?.();
+      if (curKernelId && session.kernelId && session.kernelId === curKernelId) return true;
+
+      const curSessionId = this.adapter.kernel.runtime?.sessionId;
+      if (curSessionId && session.sessionId && session.sessionId === curSessionId) return true;
+
+      const myNbId = this.adapter.getNotebookId();
+      if (myNbId && typeof session.notebookId?.equals === 'function' && session.notebookId.equals(myNbId)) {
+        return true;
       }
-      if (!outcome || await handleOutcome(outcome)) {
-        finished = Boolean(outcome);
-        break;
+
+      const myFileId = this.adapter.getFileId();
+      const sFileId = extractFileId(session.fileId) || extractFileId(session.notebookId);
+      if (sFileId) {
+        return Boolean(myFileId && sFileId === myFileId);
       }
-    } catch (err) {
-      if (err instanceof FatalError) {
-        console.error('[G4] 终止:', err.message);
-        finished = true;
-        break;
+
+      // 无 fileId 且非第三方/未知会话时，仅允许唯一标题精确匹配
+      if (session.thirdPartySession) return false;
+      const title = (session.title || '').trim();
+      const myTitle = this.adapter.getTitle();
+      if (!title || title === 'Unknown notebook' || !myTitle) return false;
+
+      const normTarget = normalizeTitle(myTitle);
+      const candidates = allSessions.filter((item) => {
+        if (item.thirdPartySession) return false;
+        if (extractFileId(item.fileId) || extractFileId(item.notebookId)) return false;
+        const t = (item.title || '').trim();
+        return t === myTitle || (normTarget && normalizeTitle(t) === normTarget);
+      });
+      return candidates.length === 1 && candidates[0] === session;
+    }
+
+    async listOwnedSessions() {
+      const allSessions = await withTimeout(
+        this.adapter.kernel.listNotebookSessions(),
+        CONFIG.RPC_TIMEOUT_MS,
+        'listNotebookSessions',
+      );
+      const liveIds = new Set(allSessions.map((s) => this.getSessionManagedId(s)).filter(Boolean));
+      const activeManagedId = this.adapter.getManagedEndpoint()?.managedId || '';
+      for (const id of [...this.ownedManagedIds]) {
+        if (!liveIds.has(id) && id !== activeManagedId) {
+          this.ownedManagedIds.delete(id);
+        }
       }
-      console.warn('[G4] 本轮异常，立即重试:', err?.message || err);
-      await recover();
+      const ownedSessions = allSessions.filter((s) => this.isOwnedSession(s, allSessions));
+      return { allSessions, ownedSessions };
+    }
+
+    async terminateSessionSafe(session) {
+      const sManagedId = this.getSessionManagedId(session);
+      const curManagedId = this.adapter.getManagedEndpoint()?.managedId || '';
+      const curKernelId = this.adapter.kernel.getKernelId?.() || '';
+      const curSessionId = this.adapter.kernel.runtime?.sessionId || '';
+
+      // 先断开本地内核再 DeleteAssignment，避免 terminateSession 后前端对旧 VM 幽灵重连
+      if (
+        (sManagedId && sManagedId === curManagedId)
+        || (curKernelId && session.kernelId === curKernelId)
+        || (curSessionId && session.sessionId === curSessionId)
+      ) {
+        this.adapter.kernel.disconnect(true);
+      }
+
+      try {
+        await withTimeout(
+          this.adapter.kernel.terminateSession(session),
+          CONFIG.RPC_TIMEOUT_MS,
+          'terminateSession',
+        );
+      } catch (err) {
+        const status = err?.response?.status ?? err?.status;
+        if (status === 404 || status === 502) return;
+        throw err;
+      }
+    }
+
+    async settleBeforeRelease(waitConnectMs) {
+      this.trackCurrentEndpoint();
+      const activeEntry = this.adapter.activeConnect;
+      const inFlight = this.adapter.isConnecting() || Boolean(activeEntry && !activeEntry.settled);
+      if (!inFlight) return { becameG4: false };
+
+      const hasEndpoint = Boolean(this.adapter.getManagedEndpoint());
+      const deadline = Date.now() + (hasEndpoint ? waitConnectMs : CONFIG.ALLOCATE_WAIT_MS);
+
+      while (Date.now() < deadline && !shouldStop() && !this.ui.detectBlocker()) {
+        this.trackCurrentEndpoint();
+        for (const dlg of this.ui.openDialogs()) {
+          const kind = this.ui.classifyDialog(dlg);
+          if (kind === 'unavailable') await this.ui.closeDialog(dlg, 'cancel');
+          else if (kind === 'error') await this.ui.closeDialog(dlg, 'ok');
+        }
+
+        const connectDone = !activeEntry || activeEntry.settled;
+        if ((connectDone && !this.adapter.isConnecting()) || this.adapter.isConnected() || (connectDone && this.adapter.isDisconnected())) {
+          break;
+        }
+        await sleep(100);
+      }
+
+      this.trackCurrentEndpoint();
+      const info = this.adapter.getAssignedBackend();
+      if (this.adapter.isConnected() && this.adapter.isG4Backend(info) && !this.ui.fallbackSnackbar()) {
+        return { becameG4: true, label: info.label };
+      }
+      return { becameG4: false };
+    }
+
+    async waitLocalDisconnected(timeoutMs = 2000) {
+      const end = Date.now() + timeoutMs;
+      while (Date.now() < end && !shouldStop()) {
+        if (this.adapter.isDisconnected() && !this.adapter.getManagedEndpoint()) return true;
+        await sleep(80);
+      }
+      return this.adapter.isDisconnected() && !this.adapter.getManagedEndpoint();
+    }
+
+    async releaseCurrentSession({ waitConnectMs = CONFIG.CONNECT_SETTLE_MS } = {}) {
+      this.ui.dismissFallbackSnackbar();
+
+      const settleRes = await this.settleBeforeRelease(waitConnectMs);
+      if (settleRes.becameG4) {
+        return { released: false, becameG4: true, label: settleRes.label, terminatedCount: 0 };
+      }
+      if (shouldStop() || this.ui.detectBlocker()) {
+        return { released: false, becameG4: false, terminatedCount: 0 };
+      }
+
+      let terminatedCount = 0;
+
+      // 阶段 1：优先使用 unassignCurrentVm({ skipConfirm: true })
+      // 同步 disconnect() 并直接 DeleteAssignment，跳过弹窗与 IPython session 404 等待
+      const ep = this.adapter.getManagedEndpoint();
+      if (ep) {
+        this.trackCurrentEndpoint();
+        try {
+          await withTimeout(
+            this.adapter.kernel.unassignCurrentVm({ skipConfirm: true }),
+            CONFIG.RPC_TIMEOUT_MS,
+            'unassignCurrentVm',
+          );
+          terminatedCount++;
+        } catch (err) {
+          console.warn('[G4] unassignCurrentVm 异常，将由后端 session 核验兜底:', err?.message || err);
+        }
+      } else if (this.adapter.isConnected() || this.adapter.isRunning()) {
+        this.adapter.kernel.disconnect(true);
+      }
+
+      // 阶段 2：等待可能被打断的连接 Promise 收敛，并清理瞬态弹窗
+      await this.adapter.waitActiveConnectSettled(3000);
+      await this.ui.clearTransientDialogs();
+
+      // 阶段 3：强制通过 listNotebookSessions() 核验后端，清理 b/396130284 及失败残留
+      let backendClear = false;
+      for (let round = 0; round < CONFIG.RELEASE_RETRIES && !shouldStop() && !this.ui.detectBlocker(); round++) {
+        let ownedSessions = [];
+        try {
+          ({ ownedSessions } = await this.listOwnedSessions());
+        } catch (err) {
+          console.warn(`[G4] 第 ${round + 1} 次核验后端 session 失败:`, err?.message || err);
+          await sleep(400 * (round + 1));
+          continue;
+        }
+
+        if (ownedSessions.length === 0) {
+          backendClear = true;
+          break;
+        }
+
+        for (const sess of ownedSessions) {
+          if (shouldStop() || this.ui.detectBlocker()) break;
+          const sid = this.getSessionManagedId(sess) || sess.sessionId || 'unknown';
+          const gpu = sess.tunnelEndpoint?.getAcceleratorModel?.() || sess.tunnelEndpoint?.getAccelerator?.() || 'CPU';
+          console.log(`[G4] 清理当前笔记本残留 session (${gpu}, ${sid})...`);
+          try {
+            await this.terminateSessionSafe(sess);
+            terminatedCount++;
+          } catch (err) {
+            console.warn(`[G4] terminateSession 失败 (${sid}):`, err?.message || err);
+          }
+        }
+        await sleep(300 * (round + 1));
+      }
+
+      if (!this.adapter.isDisconnected() || this.adapter.getManagedEndpoint()) {
+        this.adapter.kernel.disconnect(true);
+      }
+      const localClear = await this.waitLocalDisconnected(2000);
+      await this.ui.clearTransientDialogs();
+      this.ui.dismissFallbackSnackbar();
+
+      return {
+        released: Boolean(backendClear && localClear),
+        becameG4: false,
+        terminatedCount,
+      };
+    }
+
+    async sweepOrphanSessions() {
+      if (shouldStop() || this.ui.detectBlocker()) return 0;
+      try {
+        const { ownedSessions } = await this.listOwnedSessions();
+        if (!ownedSessions.length) return 0;
+        console.log(`[G4] 发现当前笔记本存在 ${ownedSessions.length} 个未释放后端 session，先执行清理...`);
+        const res = await this.releaseCurrentSession({ waitConnectMs: 0 });
+        return res.terminatedCount;
+      } catch (err) {
+        console.warn('[G4] 预检残留 session 失败（忽略继续）:', err?.message || err);
+        return 0;
+      }
     }
   }
 
-  if (!finished && !shouldStop()) {
-    console.warn(`[G4] 已达到最大重试次数 (${MAX_ATTEMPTS})，停止重试`);
+  // ---------- 5. 主状态机编排 ----------
+
+  class G4Connector {
+    constructor(adapter, ui, releaser) {
+      this.adapter = adapter;
+      this.ui = ui;
+      this.releaser = releaser;
+    }
+
+    async handleSuccess(label) {
+      console.log(`[G4] 成功连接 ${label}`);
+      this.ui.playSuccessSound();
+      if (CONFIG.AUTO_RUN_ALL) {
+        const triggered = await this.adapter.runAll();
+        if (!triggered) {
+          console.warn('[G4] 未能自动触发“全部运行”');
+        }
+      }
+    }
+
+    async inspectDialogs() {
+      for (const dlg of this.ui.openDialogs()) {
+        const kind = this.ui.classifyDialog(dlg);
+        if (kind === 'blocker') {
+          return { kind: 'blocker', reason: `检测到阻断弹窗: ${this.ui.deepText(dlg).slice(0, 100)}` };
+        }
+        if (kind === 'too_many_sessions') {
+          await this.ui.closeDialog(dlg, 'cancel');
+          return { kind: 'too_many_sessions' };
+        }
+        if (kind === 'unavailable') {
+          const text = this.ui.deepText(dlg).slice(0, 120);
+          await this.ui.closeDialog(dlg, 'cancel');
+          return { kind: 'unavailable', text };
+        }
+        if (kind === 'error') {
+          await this.ui.closeDialog(dlg, 'ok');
+        } else if (kind === 'disconnect') {
+          await this.ui.closeDialog(dlg, 'cancel');
+        }
+      }
+      return null;
+    }
+
+    async waitConnectOutcome() {
+      let wakeResolve = null;
+      const wake = () => {
+        if (wakeResolve) {
+          const fn = wakeResolve;
+          wakeResolve = null;
+          fn();
+        }
+      };
+      const waitTick = () => new Promise((resolve) => {
+        let timer = null;
+        const finish = () => {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (wakeResolve === finish) wakeResolve = null;
+          resolve();
+        };
+        wakeResolve = finish;
+        timer = setTimeout(finish, CONFIG.POLL_MS);
+      });
+
+      const dispose = this.adapter.subscribeState(wake);
+      try {
+        while (true) {
+          if (shouldStop()) return { kind: 'stopped' };
+
+          const blocker = this.ui.detectBlocker();
+          if (blocker) return { kind: 'blocker', reason: blocker };
+
+          const dlgOutcome = await this.inspectDialogs();
+          if (dlgOutcome) return dlgOutcome;
+
+          this.releaser.trackCurrentEndpoint();
+          const info = this.adapter.getAssignedBackend();
+
+          if (info && !this.adapter.isG4Backend(info)) {
+            return { kind: 'fallback', label: info.label };
+          }
+          const fb = this.ui.fallbackSnackbar();
+          if (fb) {
+            return { kind: 'fallback', label: info?.label || this.ui.deepText(fb) || '非 G4' };
+          }
+
+          if (this.adapter.isConnected()) {
+            if (this.adapter.isG4Backend(info) && !this.ui.fallbackSnackbar()) {
+              return { kind: 'g4', label: info.label };
+            }
+            if (info) {
+              return { kind: 'fallback', label: info.label };
+            }
+          }
+
+          const activeEntry = this.adapter.activeConnect;
+          if (this.adapter.isDisconnected() && (!activeEntry || activeEntry.settled)) {
+            // Q3c 异常后弹窗为异步挂载，等待极短宽限期以捕获 blocked / too_many_sessions / unavailable
+            const graceEnd = Date.now() + CONFIG.DIALOG_GRACE_MS;
+            while (Date.now() < graceEnd && !shouldStop()) {
+              const lateBlocker = this.ui.detectBlocker();
+              if (lateBlocker) return { kind: 'blocker', reason: lateBlocker };
+              const lateDlg = await this.inspectDialogs();
+              if (lateDlg) return lateDlg;
+              await sleep(50);
+            }
+            return { kind: 'disconnected', error: activeEntry?.error || null };
+          }
+
+          await waitTick();
+        }
+      } finally {
+        dispose();
+      }
+    }
+
+    async handleOutcome(outcome) {
+      switch (outcome.kind) {
+        case 'stopped':
+          console.log('[G4] 已手动停止');
+          return true;
+
+        case 'blocker':
+          console.warn('[G4] 触发人工阻断，停止重试:', outcome.reason);
+          return true;
+
+        case 'g4':
+          await this.handleSuccess(outcome.label);
+          return true;
+
+        case 'fallback': {
+          console.log(`[G4] 检测到回退 (${outcome.label})，释放当前笔记本 session...`);
+          const res = await this.releaser.releaseCurrentSession();
+          if (res.becameG4) {
+            await this.handleSuccess(res.label);
+            return true;
+          }
+          if (!res.released && !shouldStop() && !this.ui.detectBlocker()) {
+            console.warn('[G4] 本次释放未完全确认，将在下一轮重试前再次核验');
+          }
+          return false;
+        }
+
+        case 'too_many_sessions': {
+          console.warn('[G4] 检测到“活动会话过多”，尝试清理当前笔记本残留 session...');
+          await this.adapter.waitActiveConnectSettled(2000);
+          const res = await this.releaser.releaseCurrentSession({ waitConnectMs: 0 });
+          if (res.terminatedCount === 0) {
+            let summary = '';
+            try {
+              const { allSessions } = await this.releaser.listOwnedSessions();
+              summary = allSessions.map((s) => `${s.title || 'Unknown'} (${s.tunnelEndpoint?.getAcceleratorModel?.() || 'CPU'})`).join(', ');
+            } catch { }
+            throw new FatalError(
+              `并发会话数已达上限，且当前笔记本无可释放会话（其他会话未自动终止${summary ? `: ${summary}` : ''}）`,
+            );
+          }
+          return false;
+        }
+
+        case 'unavailable':
+          console.log('[G4] G4 暂不可用，已关闭提示并准备重试');
+          await this.adapter.waitActiveConnectSettled(2000);
+          if (this.releaser.ownedManagedIds.size > 0) {
+            await this.releaser.sweepOrphanSessions();
+          }
+          await sleep(CONFIG.RETRY_DELAY_MS);
+          return false;
+
+        case 'disconnected':
+          console.warn('[G4] 连接中断并回到未连接状态，准备重试...', outcome.error?.message || '');
+          await this.adapter.waitActiveConnectSettled(2000);
+          if (this.releaser.ownedManagedIds.size > 0) {
+            await this.releaser.sweepOrphanSessions();
+          }
+          await sleep(CONFIG.RETRY_DELAY_MS);
+          return false;
+
+        default:
+          return false;
+      }
+    }
+
+    async recover() {
+      await this.adapter.waitActiveConnectSettled(2000);
+      await this.ui.clearTransientDialogs();
+      this.ui.dismissFallbackSnackbar();
+      await sleep(CONFIG.RETRY_DELAY_MS);
+    }
+
+    async run() {
+      console.log(
+        `[G4] 启动自动连接 (${this.adapter.getTitle() || '未命名笔记本'}, fileId=${this.adapter.getFileId() || 'N/A'})；随时执行 window.__stopG4() 可停止`,
+      );
+      this.adapter.verifyG4Eligibility();
+
+      let finished = false;
+      for (let attempt = 1; attempt <= CONFIG.MAX_ATTEMPTS && !shouldStop(); attempt++) {
+        const blocker = this.ui.detectBlocker();
+        if (blocker) {
+          console.warn('[G4] 触发人工阻断，停止重试:', blocker);
+          finished = true;
+          break;
+        }
+
+        try {
+          await this.ui.clearTransientDialogs();
+          this.ui.dismissFallbackSnackbar();
+          this.releaser.trackCurrentEndpoint();
+
+          if (this.adapter.isConnected()) {
+            const info = this.adapter.getAssignedBackend();
+            if (this.adapter.isG4Backend(info) && !this.ui.fallbackSnackbar()) {
+              await this.handleSuccess(info.label);
+              finished = true;
+              break;
+            }
+            console.log(`[G4] 第 ${attempt}/${CONFIG.MAX_ATTEMPTS} 轮：当前为非 G4 (${info?.label || '未知'})，先释放当前 session...`);
+            const rel = await this.releaser.releaseCurrentSession({ waitConnectMs: 0 });
+            if (rel.becameG4) {
+              await this.handleSuccess(rel.label);
+              finished = true;
+              break;
+            }
+            if (!rel.released) {
+              await sleep(CONFIG.RETRY_DELAY_MS);
+              continue;
+            }
+          } else if (this.adapter.isConnecting()) {
+            console.log(`[G4] 第 ${attempt}/${CONFIG.MAX_ATTEMPTS} 轮：检测到正在连接/分配，继续等待...`);
+            const outcome = await this.waitConnectOutcome();
+            if (await this.handleOutcome(outcome)) {
+              finished = true;
+              break;
+            }
+            continue;
+          } else if (attempt === 1 || this.releaser.ownedManagedIds.size > 0) {
+            await this.releaser.sweepOrphanSessions();
+            if (shouldStop()) break;
+          }
+
+          if (!this.adapter.isDisconnected()) {
+            await sleep(CONFIG.RETRY_DELAY_MS);
+            continue;
+          }
+
+          this.adapter.ensureG4Selected();
+          console.log(`[G4] 第 ${attempt}/${CONFIG.MAX_ATTEMPTS} 次尝试连接 ${CONFIG.TARGET_GPU}...`);
+          this.adapter.startManagedConnect();
+
+          const outcome = await this.waitConnectOutcome();
+          if (await this.handleOutcome(outcome)) {
+            finished = true;
+            break;
+          }
+        } catch (err) {
+          if (err instanceof FatalError) {
+            console.error('[G4] 终止:', err.message);
+            finished = true;
+            break;
+          }
+          console.warn('[G4] 本轮异常，恢复后重试:', err?.message || err);
+          await this.recover();
+        }
+      }
+
+      if (!finished && !shouldStop()) {
+        console.warn(`[G4] 已达到最大重试次数 (${CONFIG.MAX_ATTEMPTS})，停止重试`);
+      }
+    }
   }
+
+  const ui = new ColabUiBridge();
+  const adapter = new ColabRuntimeAdapter();
+  const releaser = new SessionReleaser(adapter, ui);
+  const connector = new G4Connector(adapter, ui, releaser);
+  await connector.run();
 })();

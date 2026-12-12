@@ -6,6 +6,7 @@ data:
   competition: llm-classification-finetuning
   raw_dir: data/raw
   processed_path: data/processed/external_merged/train_validation.parquet
+  joint_validation_rank_path: data/processed/external_english_rarity_rank.csv
   external_rank_path: data/processed/external_english_rarity_rank.csv
   train_supplement_path: null
   build_supplement_path: null

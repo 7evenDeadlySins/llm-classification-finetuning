@@ -23,7 +23,7 @@ Relative deviation `abs(validation_share / f - 1)` must be strictly below `0.005
 
 ## Processed data
 
-The repository-backed logical path is `data/processed/train_validation.parquet`. Current presets select external rows from `data/processed/external_merged/train_validation.parquet` (220,492 rows, stored outside Git). Always point `data.processed_path` to the logical `.parquet` path:
+The repository-backed logical path is `data/processed/train_validation.parquet`. The root and full-merge presets read `data/processed/external_merged/train_validation.parquet` (220,492 rows, stored outside Git). Always point `data.processed_path` to the logical `.parquet` path:
 - `< 100 MiB`: single Zstandard-compressed `.parquet` file.
 - `>= 100 MiB`: `.parquet.manifest.json` + `.parquet.parts/` (volumes `<= 99 MiB`).
 
@@ -42,7 +42,7 @@ Loaders reject missing values, invalid labels, `is_swapped=True` rows, duplicate
 
 ## Merged external preferences
 
-The real preference merge (`Kaggle + LMSYS 33K + Arena human + Arena expert`) follows the [adopted processing principles](recommended-external-data.md#adopted-processing-principles): hard labels only, equal row weights, and `40,960`-token branch context limit without truncation. Current presets use [ranked external selection](#ranked-external-training-selection) and set `train_supplement_path: null` and `build_supplement_path: null`.
+The real preference merge (`Kaggle + LMSYS 33K + Arena human + Arena expert`) follows the [adopted processing principles](recommended-external-data.md#adopted-processing-principles) with hard labels, equal row weights, and a 40,960-token branch context limit without truncation. The root preset enables [ranked external selection](#ranked-external-training-selection). Both supplement paths are `null` in all presets.
 
 Rebuild from the project root (CPU + tokenizer/config only; network needed for initial raw downloads):
 
@@ -87,18 +87,42 @@ retained_rows, dedup_audit, vote_counts = result.data, result.audit, result.vote
 
 Pass only Kaggle rows as `existing_rows` (with `split`) and combine LMSYS + other external rows in `external_rows`. After rebuilding, update `validation.validation_fraction` to `11495 / total_rows` in YAML and regenerate any configured supplements (do not run `init` or `preprocess` on merged data).
 
+### English token rarity ranking
+
+The [2026-12-12 ranking CSV](../data/processed/external_english_rarity_rank.csv) scores all 163,015 external training battles across languages from the full 220,492-row merge. Its reference is the English subset of Kaggle train. The 11,495 frozen validation rows contribute no counts.
+
+1. **Screen only the 45,982 Kaggle training rows for English.** Check the prompt, A answers and B answers independently, joining turns within each field and skipping nulls. Remove URLs for detection and reject letters outside Latin, Greek and Common scripts. Strip fenced and inline code for language detection. Require detectable text and an English result in all three fields from Lingua 2.2.0 (all languages, minimum relative distance 0.12). Also split on line breaks and sentence endings. Reject a row if a segment with at least 40 characters and eight words confidently indicates another language (distance 0.60). Short or code-only fields can fail this screen.
+2. **Count reference tokens.** Use all **35,205** eligible Kaggle training rows together. Encode each original message separately with the pinned Skywork SR2 tokenizer (`fd958fef475f323f4e6b195930e3dd918485c668`), retaining code, links, case and punctuation. Omit chat templates and special tokens. Pool both branches in one frequency table, counting each prompt twice and each answer once per battle. The reference contains **28,067,473** token occurrences.
+3. **Score the two branches.** For a token with count `c(t)`, use `p(t) = (c(t) + 0.5) / (28,067,473 + 0.5 × V)`, where `V = 151,655` counts distinct non-special vocabulary IDs. Each branch score is the mean of `−ln p(t)` across every prompt and answer token on that side, over all turns. The CSV's branch lengths include the prompt. Training budgets separately count the formatted chat inputs.
+4. **Rank external rows.** Sort by `total_score = score_a + score_b` descending, then numeric `id` ascending. Rank 1 has the rarest token usage. Labels play no role in scoring. The **163,015** rows comprise 135,440 Arena human, 24,227 LMSYS and 3,348 Arena expert battles. Tokens uncommon in English can give non-English rows high scores.
+
+### Two-stage LoRA validation
+
+The root and full-merge presets set `data.joint_validation_rank_path` to the ranking CSV. Each joint epoch includes all 45,982 Kaggle training rows. The first `epochs - 1` epochs reuse one selection across all ranked external sources. The final epoch selects independently from ranked LMSYS rows. With one epoch, only the LMSYS selection runs.
+
+For each stage, keep the largest external row count `m` for which both class quotas fit. The tie quota is `round_half_up(m * 14230 / 45982)` for the current Kaggle split. Select ties and non-ties separately by ascending CSV rank in the first stage and descending rank in the final stage. Ranking determines membership. The batch planner handles training order.
+
+| Joint stage | External rows | External ties | Training rows |
+| --- | ---: | ---: | ---: |
+| All external sources | 146,639 | 45,380 | 192,621 |
+| LMSYS | 22,937 | 7,098 | 68,919 |
+
+All joint epochs evaluate on the same 11,495 frozen Kaggle IDs. The checkpoint identity includes the selected IDs and epoch counts for each stage.
+
 ### Ranked external training selection
 
-Presets set `data.external_rank_path: data/processed/external_english_rarity_rank.csv` (`rank`, `id`, `source`, `label`). For the active scope (validation/warmup or build), the loader uses the Kaggle training A+B token sum as the external token budget, sets external ties to `round_half_up(n * Kaggle_tie_share)`, selects ties and non-ties separately in ascending `rank`, and picks `n` whose token total is closest to the budget (smaller `n` on ties). Lengths reuse `token_stats.parquet` when matching, or count via the active tokenizer. Set `data.external_rank_path: null` to train on the full saved partition.
+The [full-merge validation preset](../configs/1.yaml) sets `data.external_rank_path: null`. Its frozen validation and validation head warmup use all 163,015 external training rows plus 45,982 Kaggle training rows.
+
+The [root preset](../config.yaml) sets `data.external_rank_path: data/processed/external_english_rarity_rank.csv`. The loader reads `rank`, `id`, `source` and `label`. For the active scope (validation/warmup or build), it uses the Kaggle training A+B token sum as the external token budget, sets external ties to `round_half_up(n * Kaggle_tie_share)`, selects ties and non-ties separately in ascending `rank`, and picks `n` whose token total is closest to the budget (smaller `n` on ties). Lengths reuse `token_stats.parquet` when matching, or count via the active tokenizer.
 
 | Scope | Kaggle rows | Kaggle tokens | External rows | External ties | External tokens | Total train rows |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Validation / standalone warmup | 45,982 | 35,856,134 | 6,658 | 2,060 | 35,865,470 | 52,640 |
-| Full-data builds / inline warmup | 57,477 | 44,873,727 | 8,934 | 2,765 | 44,865,610 | 66,411 |
+| Frozen validation / validation head warmup | 45,982 | 35,856,134 | 12,882 | 3,987 | 35,861,303 | 58,864 |
+| Full-data builds / inline warmup | 57,477 | 44,873,727 | 15,238 | 4,716 | 44,875,088 | 72,715 |
 
 ### External non-tie downsampling
 
-Historical 2026-11-18 snapshot (`data/processed/external_merged_downsampled/`, not retained locally) removed 16,382 external non-tie training rows from the 220,492-row merge (`9c1f041d...`) to yield **204,110** rows (**192,615** train, **11,495** validation; `c0e4ca20...`; tie share 30.94802%). Candidates were sorted by prompt frequency desc, sum of branch frequencies desc, single-turn first, `tokens_a + tokens_b` desc, and `id` asc (removing 12,270 Arena human, 3,365 LMSYS, 747 Arena expert). Current presets instead use ranked selection from the full merge.
+Historical 2026-11-18 snapshot (`data/processed/external_merged_downsampled/`, not retained locally) removed 16,382 external non-tie training rows from the 220,492-row merge (`9c1f041d...`) to yield **204,110** rows (**192,615** train, **11,495** validation; `c0e4ca20...`; tie share 30.94802%). Candidates were sorted by prompt frequency desc, sum of branch frequencies desc, single-turn first, `tokens_a + tokens_b` desc, and `id` asc (removing 12,270 Arena human, 3,365 LMSYS, 747 Arena expert).
 
 ## Tie duplication
 

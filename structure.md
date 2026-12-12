@@ -30,7 +30,7 @@ flowchart TD
     Saved --> Merge["Frozen-holdout hard-vote merge"]
     External["Pinned real preference releases"] --> Merge
     Merge --> Data["Saved merged data"]
-    Ranking["External ranking CSV"] --> Selection["Scope-specific external selection"]
+    Ranking["Optional external ranking CSV"] --> Selection["Scope-specific external selection"]
     Data --> Selection
     Selection --> Validate["Holdout validation"]
     Selection --> Warmup["Train-only head-warmup cache"]
@@ -48,8 +48,10 @@ flowchart TD
 The saved split included in Git can enter this flow without downloading raw data.
 Standalone warmup is optional; inline LoRA runs create/reuse their compatible
 warmup state. Validation does not save production checkpoints. Builds use Kaggle
-IDs from both partitions. Current presets select external rows from the saved
-merge to match the active Kaggle token volume and tie share by row count. See
+IDs from both partitions. Full-merge builds use every saved external row.
+For joint validation the root and full-merge presets select two balanced sets from the ranked external rows.
+The root preset selects external rows to match the active Kaggle token volume
+and tie share by row count. See
 [ranked external selection](docs/data-preparation.md#ranked-external-training-selection).
 The presets set both `data.train_supplement_path` and
 `data.build_supplement_path` to `null` (both `tie_duplicate` and `synthetic_tie`
@@ -180,7 +182,7 @@ with the current SR2 head and warmup feature identities, rather than legacy MLP 
 | `contracts.py` | Execution modes, pipeline interface, and validation/build/warmup result summaries, including best-validation epoch/t, final build t, optional executed warmup/joint epoch counts and merged-backbone path for builds |
 | `supplement.py` | Scope-specific supplement loading (synthetic ties and real-row tie duplicates), calculated counts, source fingerprint/provenance and validation-isolation checks, independent historical-score validation, and composite training fingerprints |
 | `inputs.py` | Processed table loading, strict original-only split/ID validation, multipart reads, reconstructed source fingerprints, and verified merge token statistics |
-| `external_selection.py` | CSV rank validation, eligible-ID matching, scope-specific token budgets with the Kaggle tie share by row count, and selected-data fingerprinting |
+| `external_selection.py` | CSV rank validation, eligible-ID matching, scope-specific token budgets with the Kaggle tie share by row count, two-stage validation selection with reversed final LMSYS rank, and selected-data fingerprinting |
 | `data.py` | Tokenizer-injected official chat-template serialization and pairwise training repository |
 | `hardware.py` | CUDA/precision validation, single-GPU placement, isolated phase intervals with cross-epoch allocator maxima, and reset-safe global peaks |
 | `backbone.py` | Local weight/configuration content fingerprints for caches |
@@ -240,7 +242,7 @@ defaults to `./results` and controls validation, report, and log roots.
 | `data/processed/train_validation.parquet` | Logical saved split; single file or manifest plus volumes |
 | `data/processed/lmsys33k/` | Historical Kaggle + LMSYS snapshot, also the frozen Kaggle baseline for the merger |
 | `data/processed/external_merged/` | Full real-only hard-label candidate pool (220,492 rows), frozen validation IDs, conversion/vote/token audits and checksums |
-| `data/processed/external_english_rarity_rank.csv` | Ranked external candidates for training selection |
+| `data/processed/external_english_rarity_rank.csv` | 163,015 external candidates in [token rarity order relative to English Kaggle train](docs/data-preparation.md#english-token-rarity-ranking), used by `data.external_rank_path` and `data.joint_validation_rank_path` |
 | `data/processed/external_merged_downsampled/` | Separate real-only hard-label snapshot (204,110 rows after removing 16,382 external non-tie training rows), ranked deletion audit, token stats, and checksums |
 | `data/tie_duplicate/external_merged/train/` | Train-scope prioritized tie duplicate supplement bound to `external_merged` (currently disabled via `train_supplement_path: null`) |
 | `data/synthetic_tie/external_merged/context40960/train/`, `build/` | Scope-specific train/build synthetic tie target paths (currently disabled and removed locally) |

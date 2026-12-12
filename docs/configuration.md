@@ -15,6 +15,7 @@ Start from [config.yaml](../config.yaml) or a complete preset in [configs/](../c
 | `--config PATH` | `./config.yaml` | Complete YAML config |
 | `data.raw_dir` | Required (`data/raw` in root preset) | Raw competition CSVs |
 | `data.processed_path` | Required `.parquet` path | Saved train/validation data (or multipart layout) |
+| `data.joint_validation_rank_path` | `null` (optional `.csv`) | Two-stage LoRA joint validation |
 | `data.external_rank_path` | `null` (optional `.csv`) | Ranked external training selection |
 | `data.train_supplement_path` | `null` (optional `.parquet`) | Supplement for validation training and standalone warmup |
 | `data.build_supplement_path` | `null` (optional `.parquet`) | Supplement for full-data builds |
@@ -50,6 +51,7 @@ All fields are required unless a default is shown. Numbers must be finite; integ
 | `data.competition` | Nonempty string |
 | `data.raw_dir` | Nonempty path |
 | `data.processed_path` | Nonempty path ending in `.parquet` |
+| `data.joint_validation_rank_path` | Optional CSV for [two-stage LoRA validation](data-preparation.md#two-stage-lora-validation). Each stage retains the largest ranked external subset matching the Kaggle training tie share. |
 | `data.external_rank_path` | `.csv` path or `null` (default `null`). Matches Kaggle token volume and tie share; saved Parquet must include `source`. See [ranked external selection](data-preparation.md#ranked-external-training-selection) |
 | `data.train_supplement_path` | Separate `.parquet` path or `null` (default `null`) |
 | `data.build_supplement_path` | Separate `.parquet` path or `null` (default `null`); must use separate, non-nested directories from `train_supplement_path` and `processed_path` |

@@ -40,6 +40,7 @@ class ModelData:
 	fingerprint: str
 	supplement_fingerprint: str | None = None
 	has_external_training: bool = False
+	validation_stages: tuple[pd.DataFrame, ...] = ()
 
 
 class ConversationSerializer:
@@ -183,10 +184,16 @@ class ModelDataRepository:
 		"""Return the cache-relevant conversation format identifier."""
 		return self._serializer.FORMAT_VERSION
 
-	def load(self, *, include_build_supplement: bool = False) -> ModelData:
+	def load(
+		self,
+		*,
+		include_build_supplement: bool = False,
+		joint_rank_path: Path | None = None,
+		epochs: int = 1,
+	) -> ModelData:
 		"""Return validated references, canonical texts, and a training-data fingerprint."""
 		inputs = self._loader.load(
-			include_source=True if self._external_rank_path is not None else None
+			include_source=True if self._external_rank_path or joint_rank_path else None
 		)
 		selected = inputs
 		if self._external_rank_path is not None:
@@ -225,12 +232,28 @@ class ModelDataRepository:
 			fingerprint = BuildSupplementLoader.combined_fingerprint(
 				fingerprint, supplement.fingerprint
 			)
+		stages = ()
+		text_data = data
+		if joint_rank_path is not None:
+			stages = RankedExternalSelector(joint_rank_path).validation_stages(
+				inputs.data, epochs
+			)
+			# Warmup and its cache use the original selection. Joint splits share its token store.
+			joint_ids = pd.concat([stage["id"] for stage in stages])
+			additional = inputs.data["id"].isin(joint_ids) & ~inputs.data["id"].isin(
+				data["id"]
+			)
+			if additional.any():
+				text_data = pd.concat(
+					[data, inputs.data.loc[additional]], ignore_index=True
+				)
 		del inputs, selected
 		return ModelData(
 			reference=data.loc[:, ["id", "label", "split", "is_swapped"]]
 			.copy()
 			.reset_index(drop=True),
-			canonical_texts=self._serialize(data),
+			canonical_texts=self._serialize(text_data),
+			validation_stages=stages,
 			fingerprint=fingerprint,
 			supplement_fingerprint=supplement_fingerprint,
 			has_external_training=has_external,

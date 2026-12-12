@@ -64,8 +64,10 @@ def run_batch(
 			try:
 				app = AppConfig.load(config)
 				full_data = build and model != "warmup"
+				joint_validation = not build and model.endswith("-lora")
 				paths = (
 					app.data.processed_path,
+					app.data.joint_validation_rank_path if joint_validation else None,
 					app.data.external_rank_path,
 					app.data.build_supplement_path
 					if full_data
@@ -80,6 +82,7 @@ def run_batch(
 						project_root=project,
 						source_root=data_source_root,
 						include_build_supplement=full_data,
+						include_joint_validation=joint_validation,
 					).run()
 					prepared.add(paths)
 					if copied:

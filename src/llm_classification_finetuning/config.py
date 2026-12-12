@@ -39,6 +39,7 @@ class DataConfig:
 	build_supplement_path: Path | None = None
 	train_supplement_path: Path | None = None
 	external_rank_path: Path | None = None
+	joint_validation_rank_path: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,6 +229,7 @@ class AppConfig:
 				"build_supplement_path",
 				"train_supplement_path",
 				"external_rank_path",
+				"joint_validation_rank_path",
 			},
 			"data",
 		)
@@ -284,16 +286,18 @@ class AppConfig:
 			raise ConfigurationError(
 				"data.processed_path must point to a .parquet file."
 			)
-		external_rank_path = None
-		if (rank_value := data_section.get("external_rank_path")) is not None:
-			external_rank_path = _resolve_path(
-				working_dir,
-				_require_non_empty_string(rank_value, "data.external_rank_path"),
+
+		def rank_path(field: str) -> Path | None:
+			value = data_section.get(field)
+			if value is None:
+				return None
+			path = _resolve_path(
+				working_dir, _require_non_empty_string(value, f"data.{field}")
 			)
-			if external_rank_path.suffix.lower() != ".csv":
-				raise ConfigurationError(
-					"data.external_rank_path must point to a .csv file."
-				)
+			if path.suffix.lower() != ".csv":
+				raise ConfigurationError(f"data.{field} must point to a .csv file.")
+			return path
+
 		build_supplement_value = data_section.get("build_supplement_path")
 		build_supplement_path = (
 			None
@@ -397,7 +401,8 @@ class AppConfig:
 				processed_path=processed_path,
 				build_supplement_path=build_supplement_path,
 				train_supplement_path=train_supplement_path,
-				external_rank_path=external_rank_path,
+				external_rank_path=rank_path("external_rank_path"),
+				joint_validation_rank_path=rank_path("joint_validation_rank_path"),
 			),
 			validation=ValidationConfig(
 				validation_fraction=validation_fraction,

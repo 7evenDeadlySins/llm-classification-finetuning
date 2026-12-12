@@ -100,7 +100,7 @@ class LoRAModelPipeline:
 				include_build_supplement=build,
 				defer_joint_tokens=True,
 			)
-			if batches.data.has_external_training:
+			if batches.data.has_external_training or batches.data.validation_stages:
 				return self._joint_run(
 					batches, mode, refresh_cache, gpu_memory_monitor, started
 				)
@@ -197,6 +197,24 @@ class LoRAModelPipeline:
 			"validation": asdict(self._config.validation),
 			"tag": self._tag,
 		}
+		stages = batches.data.validation_stages
+		if stages:
+			identity["validation_stages"] = [
+				{
+					"stage": "lmsys" if index == len(stages) - 1 else "all_external",
+					"epochs": 1
+					if index == len(stages) - 1
+					else self._model_config.epochs - 1,
+					"ids_sha256": batches.training_ids_key(stage["id"].sort_values()),
+					"rows": len(stage),
+					"ties": int(stage["label"].eq(2).sum()),
+					"sources": {
+						str(source): int(count)
+						for source, count in stage["source"].value_counts().items()
+					},
+				}
+				for index, stage in enumerate(stages)
+			]
 		joint = JointCheckpoint(self._config.cache_dir, identity, monitor)
 		with (
 			RunSession.open(self._config.result_dir, mode.value) as session,
@@ -212,7 +230,15 @@ class LoRAModelPipeline:
 					CacheStorage.writer_lock(target.with_name(f".{target.name}.lock"))
 				)
 			if joint.phase not in {"publishing", "complete"}:
-				training = batches.get_training(full_data=build)
+				stage = None
+				if stages:
+					epoch = state["epoch"] + int(
+						joint.phase in {"warmup", "epoch_complete"}
+					)
+					stage = (
+						stages[-1] if epoch == self._model_config.epochs else stages[0]
+					)
+				training = batches.get_training(full_data=build, stage=stage)
 				if build:
 					self._checkpoint_store.check_writable()
 					self._merged_backbone_store.check_writable()
@@ -235,7 +261,9 @@ class LoRAModelPipeline:
 				)
 				state["training_rows"] = len(training.reference)
 				state["source_training_rows"] = int(
-					reference.loc[reference["split"].eq("train"), "id"].nunique()
+					training.reference["id"].nunique()
+					if stages
+					else reference.loc[reference["split"].eq("train"), "id"].nunique()
 				)
 				trainer.fit(
 					model,
@@ -244,6 +272,11 @@ class LoRAModelPipeline:
 					seed=self._model_config.random_state,
 					validation=validation,
 					joint=joint,
+					warmup_reference=reference.loc[
+						reference["split"].eq("train") & ~reference["is_swapped"]
+					]
+					if stages
+					else None,
 					description="Build" if build else "Validation run",
 				)
 			if joint.phase == "epoch_complete":
@@ -294,6 +327,8 @@ class LoRAModelPipeline:
 				"origin_run_id": state["origin_run_id"],
 				"config_total_time": format_duration(seconds),
 			}
+			if stages := joint.identity.get("validation_stages"):
+				run_metrics["validation_stages"] = stages
 			if peaks := state.get("gpu_peaks"):
 				run_metrics["gpu_memory"] = {
 					**peaks["global"],

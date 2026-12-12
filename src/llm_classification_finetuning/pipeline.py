@@ -53,6 +53,7 @@ class EnsureProcessedDataPipeline:
 		project_root: Path,
 		source_root: Path | None = None,
 		include_build_supplement: bool = False,
+		include_joint_validation: bool = False,
 	) -> None:
 		self._storages = [CacheStorage(config.data.processed_path)]
 		self._token_stats_storages: tuple[CacheStorage, ...] = ()
@@ -62,6 +63,12 @@ class EnsureProcessedDataPipeline:
 				CacheStorage(config.data.processed_path.with_name(name))
 				for name in TrainingInputLoader.TOKEN_STATS_FILES
 			)
+		if (
+			include_joint_validation
+			and (rank := config.data.joint_validation_rank_path)
+			and rank != config.data.external_rank_path
+		):
+			self._storages.append(CacheStorage(rank))
 		supplement_path = (
 			config.data.build_supplement_path
 			if include_build_supplement

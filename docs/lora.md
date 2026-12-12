@@ -65,7 +65,7 @@ RMSNorm variance, absolute values, Softplus, and final logits stay FP32. With `s
 
 - **Head warmup & frozen SR2 builds:** For `N = build_epochs > 1`, `L = learning_rate`, `M = build_min_lr` (default `L / 5`): `lr = L * exp(-((ln(L) - ln(M)) / (N - 1)) * epoch_index)` for `epoch_index` in `0..N-1` (exact `L` at start, `M` at end; `N=1` uses `L`; `M=L` is fixed). Decaying caches require an exact target-epoch hit.
 - **Frozen SR2 validation:** Uses `ReduceLROnPlateau` (`factor: 0.95`, `patience: 2`, `threshold=0`, `min_lr=0`, `eps=1e-8`) with staged `early_stopping` (`7`); see [scheduler rules](configuration.md#learning-rate-schedules).
-- **LoRA joint training:** `U = max(1, rows // G)` updates/epoch, `N = epochs * U` total updates. Holds `learning_rate` for `H = min(lr_decay_delay_epochs, epochs) * U` updates, then decays via `lr = learning_rate * (min_lr_ratio + (1 - min_lr_ratio) * (1 + cos(pi * (i - H) / (N - H - 1))) / 2)` (`min_lr_ratio` default `0.125`). Advances once per consumed optimizer group (including FP16-skipped updates).
+- **LoRA joint training:** Epoch `e` has `U_e = max(1, rows_e // G)` updates. Sum the epoch counts for `N`. Holds `learning_rate` for the first `H = sum(U_e for the delayed epochs)` updates, then decays via `lr = learning_rate * (min_lr_ratio + (1 - min_lr_ratio) * (1 + cos(pi * (i - H) / (N - H - 1))) / 2)` (`min_lr_ratio` default `0.125`). Advances once per consumed optimizer group (including FP16-skipped updates).
 
 ## Two-stage validation
 
@@ -84,7 +84,7 @@ Joint micro-batch packing uses total padded A/B tokens `P = n * (L_A + L_B)`:
 Three independent stages reset timers/counters at transitions and report `time: elapsed/estimated_total`:
 1. **Warmup feature extraction** (~20% intervals): missing unique branch batches.
 2. **Head warmup** (~20% intervals): `remaining_warmup_epochs * (W + T + V)` work units (skipped on exact inline hits; standalone hits run **Cached head evaluation** for `T + V` units).
-3. **Joint training** (~10% intervals): `epochs * (J + E + V)` work units (`E = V = 0` on builds).
+3. **Joint training** (~10% intervals): `sum(J_e + E + V)` work units across joint epochs (`E = V = 0` on builds).
 
 CPU prep, cache I/O, and publication are outside stage timers. See [shared progress](models.md#training-progress) and [timing metrics](reports.md#timing-metrics).
 

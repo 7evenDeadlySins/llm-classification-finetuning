@@ -13,6 +13,8 @@ Use the [saved split or prepare data](getting-started.md#choose-the-data-source)
 | `model SR2-Qwen3-4B-lora --build` | Selected original rows across both partitions | `models/SR2_Qwen3_4B_lora/adapter[_TAG].pt` + `merged[_TAG]/` | Yes |
 | `model warmup --build` | Selected original train rows (eval on train and validation) | Completed SR2 warmup cache and both losses | No |
 
+The root and full-merge LoRA validation presets switch to Kaggle + LMSYS for the final joint epoch. The same command resumes across the stage boundary. See [two-stage LoRA validation](data-preparation.md#two-stage-lora-validation).
+
 `Best validation epoch` reports the first epoch with the lowest unrounded validation log loss (including executed LoRA warmup epochs). Validation snapshots record `t`; builds store `t` in the head.
 
 ## Frozen Skywork reward backbone
@@ -44,7 +46,7 @@ uv run model SR2-Qwen3-4B --config config.yaml --build
 uv run model SR2-Qwen3-4B-lora --config config.yaml --build --checkpoint-tag experiment
 ```
 
-Builds train on all 57,477 Kaggle rows plus ranked external rows (8,934 external rows / 2,765 ties under the current ranking) and `data.build_supplement_path` when configured (currently `null` in all presets). There is no holdout evaluation.
+Builds train on all 57,477 Kaggle rows plus ranked external rows (15,238 external rows / 4,716 ties under the current ranking) and `data.build_supplement_path` when configured (currently `null` in all presets). There is no holdout evaluation.
 
 1. **CPU preparation & preflight:** Prepares data, tokens, and batch plans on CPU and probes both output paths for writability before CUDA/weight loading.
 2. **Warmup cache:** Keyed by all training IDs, labels, and supplement content (a train-partition cache is not a complete hit). Exact hits skip warmup; fixed-rate lower-epoch hits train remaining epochs; exponential decay requires an exact target hit or fresh run.

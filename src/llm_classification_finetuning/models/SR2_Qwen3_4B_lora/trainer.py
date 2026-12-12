@@ -459,6 +459,7 @@ class LoRATrainer:
 		progress: TrainingProgress | None = None,
 		warmup_cache_entry: WarmupCacheEntry | None = None,
 		joint: JointCheckpoint | None = None,
+		warmup_reference: pd.DataFrame | None = None,
 		early_stopping: int | None = None,
 		plateau_factor: float = 0.95,
 		plateau_patience: int = 2,
@@ -496,7 +497,7 @@ class LoRATrainer:
 		warmup_epochs = self._config.warmup_build_epochs or 0
 		if self._warmup_only != model.warmup_only:
 			raise ModelExecutionError("Model and trainer warmup_only modes must match.")
-		reference = training.reference
+		reference = training.reference if warmup_reference is None else warmup_reference
 		if reference.empty:
 			raise ModelExecutionError(f"{self._model_label} training received no rows.")
 		if validation is not None and validation.empty:
@@ -765,7 +766,9 @@ class LoRATrainer:
 					self._config.training_batch_size
 					* self._config.gradient_accumulation_steps,
 				)
-				lr_schedule = self._joint_schedule(optimizer, joint_layout)
+				lr_schedule = self._joint_schedule(
+					optimizer, (joint_layout.update_count,) * self._config.epochs
+				)
 				if validation is not None:
 					joint_validation_loader = self._create_extraction_loader(
 						validation["id"].drop_duplicates(),
@@ -961,7 +964,7 @@ class LoRATrainer:
 			validation_probabilities=best_probabilities
 			if early_stopping is not None
 			else probabilities,
-			training_rows=len(reference),
+			training_rows=len(training.reference),
 			warmup_training_loss=warmup_training_loss,
 			warmup_validation_loss=warmup_validation_loss,
 			executed_warmup_epochs=executed_warmup_epochs,
@@ -995,16 +998,15 @@ class LoRATrainer:
 		return metrics
 
 	def _joint_schedule(
-		self, optimizer: AdamW, layout: OptimizerGroupLayout
+		self, optimizer: AdamW, epoch_updates: tuple[int, ...]
 	) -> _CosineLearningRateSchedule:
 		config = self._config
 		return _CosineLearningRateSchedule(
 			optimizer,
 			learning_rate=config.learning_rate,
 			min_lr_ratio=config.min_lr_ratio,
-			total_steps=layout.update_count * config.epochs,
-			delay_steps=layout.update_count
-			* min(config.lr_decay_delay_epochs, config.epochs),
+			total_steps=sum(epoch_updates),
+			delay_steps=sum(epoch_updates[: config.lr_decay_delay_epochs]),
 		)
 
 	def _joint_session(
@@ -1023,7 +1025,16 @@ class LoRATrainer:
 			len(training.reference),
 			config.training_batch_size * config.gradient_accumulation_steps,
 		)
-		schedule = self._joint_schedule(optimizer, layout)
+		epoch_updates = (layout.update_count,) * config.epochs
+		stages = joint.identity.get("validation_stages", ())
+		if stages:
+			group_size = config.training_batch_size * config.gradient_accumulation_steps
+			epoch_updates = tuple(
+				OptimizerGroupLayout(stage["rows"], group_size).update_count
+				for stage in stages
+				for _ in range(stage["epochs"])
+			)
+		schedule = self._joint_schedule(optimizer, epoch_updates)
 		state = joint.state
 		names = {id(parameter): name for name, parameter in model.named_parameters()}
 		groups = [
@@ -1078,9 +1089,15 @@ class LoRATrainer:
 				joint.load_blob(state["order"]) if joint.phase == "training" else None
 			)
 		label = f"Joint epoch {epoch}/{config.epochs}"
+		if stages:
+			stage = stages[-1] if epoch == config.epochs else stages[0]
+			print(
+				f"{label} ({stage['stage']}): {stage['sources']}, ties={stage['ties']:,}, updates={layout.update_count:,}",
+				flush=True,
+			)
 		if joint.phase == "training":
 			cursor = state["update"]
-			if schedule.consumed != (epoch - 1) * layout.update_count + cursor:
+			if schedule.consumed != sum(epoch_updates[: epoch - 1]) + cursor:
 				raise ModelExecutionError("Joint schedule and update cursors disagree.")
 			loader = training.remaining_loader(order["groups"], cursor)
 			progress.start_stage(stage=label, total_steps=layout.update_count - cursor)

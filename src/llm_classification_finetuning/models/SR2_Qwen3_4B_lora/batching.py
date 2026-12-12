@@ -675,7 +675,13 @@ class LoRATrainingBatchRepository:
 				external_rank_path=config.data.external_rank_path,
 				token_cache=token_cache,
 			)
-			data = repository.load(include_build_supplement=include_build_supplement)
+			data = repository.load(
+				include_build_supplement=include_build_supplement,
+				joint_rank_path=config.data.joint_validation_rank_path
+				if not warmup_only and not include_build_supplement
+				else None,
+				epochs=model.epochs if isinstance(model, LoRAModelConfig) else 1,
+			)
 			return cls(
 				config=model,
 				data=data,
@@ -801,7 +807,7 @@ class LoRATrainingBatchRepository:
 		if not full_data:
 			training = training.loc[training["split"].eq("train")]
 		return WarmupCacheContext(
-			training_ids_sha256=self._ids_key(training["id"]),
+			training_ids_sha256=self.training_ids_key(training["id"]),
 			training_labels_sha256=self._labels_key(training),
 			serializer_version=self.serializer_version,
 			base_revision=self.base_revision,
@@ -821,7 +827,7 @@ class LoRATrainingBatchRepository:
 		return identity
 
 	@staticmethod
-	def _ids_key(ids: pd.Series) -> str:
+	def training_ids_key(ids: pd.Series) -> str:
 		"""Hash an already sorted original-ID set in a stable binary representation."""
 		values = np.ascontiguousarray(ids.to_numpy(dtype="<i8"))
 		return hashlib.sha256(memoryview(values)).hexdigest()
@@ -834,13 +840,15 @@ class LoRATrainingBatchRepository:
 		)
 		return hashlib.sha256(memoryview(values)).hexdigest()
 
-	def get_training(self, *, full_data: bool = False) -> PreparedTrainingSplit:
+	def get_training(
+		self, *, full_data: bool = False, stage: pd.DataFrame | None = None
+	) -> PreparedTrainingSplit:
 		"""Select holdout-training or full-data orientations and their cached batches."""
 		if self._warmup_only and full_data and not self._allow_full_data:
 			raise ModelExecutionError(
 				"Standalone warmup only supports the train partition."
 			)
-		reference = self.data.reference
+		reference = self.data.reference if stage is None else stage
 		if not full_data:
 			reference = reference.loc[reference["split"].eq("train")]
 		if self._config.ab_swap in {"inf", "none"}:
